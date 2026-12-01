@@ -5,30 +5,43 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
     nixos-raspberrypi.url = "github:nvmd/nixos-raspberrypi";
+    # The flakes below are all consumed the same way. Their NixOS modules build with the host's
+    # own `pkgs`, and their checks run here through `lib.checksFor` with each machine's own
+    # package set (pkgsRpi on aarch64). So the `follows` only keep second copies of nixpkgs,
+    # unstable and iroh-pipe out of the lock; nothing here uses what those flakes build with
+    # them.
+    #
+    # TEMPORARY: the `/<branch>` refs point at the unmerged flake conversions. When those land,
+    # drop the refs and bump the lock to the merged commits.
+
+    # The sandboxed tool environment (nix-utils/lib.nix) and its sandbox VM suite. The flake lives
+    # in nix-utils/, so with `dir=` the input's path IS that directory: `${dotfiles}/lib.nix`,
+    # not `${dotfiles}/nix-utils/lib.nix`. Its own nixGL input stays its own; both hosts pass
+    # `nixgl = null`.
     dotfiles = {
-      url = "github:sashee/dotfiles/master";
-      flake = false;
+      url = "github:sashee/dotfiles/flake?dir=nix-utils";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.unstable.follows = "nixpkgs-unstable";
     };
-    # OTLP measurement receiver for the Pi (unix socket only). Deliberately not a
-    # flake, and consumed like dotfiles: nix/module.nix is a plain NixOS module and
-    # nix/package.nix a plain callPackage, so the service is built with the target
-    # system's own nixpkgs instead of a second pinned one nothing here deploys.
+    # OTLP measurement receiver for the Pi (unix socket only), and the clock-correcting collector.
     monitoring-platform = {
-      url = "github:sashee/monitoring-platform";
-      flake = false;
+      url = "github:sashee/monitoring-platform/chore/flake";
+      inputs.nixpkgs.follows = "nixpkgs";
     };
-    # The password manager's backend for the Pi (unix socket only), consumed exactly like
-    # monitoring-platform: no flake, nix/module.nix a plain module that builds the backend and
-    # the frontend's static files with the target system's own nixpkgs.
+    # The password manager's backend for the Pi (unix socket only), on e2ee-store.
+    #
+    # Its e2ee-store is deliberately NOT shared with media-store's: each app keeps the pin it is
+    # tested with, and e2ee-store-pins checks that the two can differ.
     pw-mgr = {
-      url = "github:sashee/pw-mgr";
-      flake = false;
+      url = "github:sashee/pw-mgr/flake";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.iroh-pipe.follows = "iroh-pipe";
     };
-    # The media library for the Pi: the same backend as pw-mgr (e2ee-store, pinned inside it),
-    # consumed the same way.
+    # The media library for the Pi: the same backend as pw-mgr, consumed the same way.
     media-store = {
-      url = "github:sashee/media-store";
-      flake = false;
+      url = "github:sashee/media-store/flake";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.iroh-pipe.follows = "iroh-pipe";
     };
     # The iroh tunnels' binaries: ssh, the monitoring and ThingSpeak hops, pw-mgr, media-store.
     # Used by source -- package.nix is built with each host's own nixpkgs (irohPipeFor) and its
@@ -67,6 +80,11 @@
         key = "nixos-test#irohPipeModule";
         _module.args.irohPipe = irohPipeFor pkgs;
       };
+      # The apps' NixOS modules. Each is an importApply'd function with no key of its own, so a
+      # composition that reached one twice would declare its options twice -- where the old
+      # by-path import deduplicated silently. Keyed here so it still deduplicates.
+      pwMgrModule = { key = "nixos-test#pw-mgr"; imports = [ pw-mgr.nixosModules.default ]; };
+      mediaStoreModule = { key = "nixos-test#media-store"; imports = [ media-store.nixosModules.default ]; };
       commonDesktopHostModule = { config, ... }: {
         imports = [
           irohPipeModule
@@ -77,12 +95,12 @@
           # tested in a fast x86 VM instead of only under aarch64 TCG. Deliberately NOT in
           # hosts/anya-feher-laptop/configuration.nix: that host composes its own module list
           # (anyaFeherLaptopHostModule) and so is untouched by this.
-          "${monitoring-platform}/nix/module.nix"
+          monitoring-platform.nixosModules.default
           # ...and the collector for the same reason. The producer's path on the Pi is
           # producer -> collector -> receiver, and a fast x86 check that skipped the middle hop
           # would be exercising a topology nothing deploys -- including the clock gate being
           # OFF, which is a consequence of that hop (see common.systemMetrics.viaCollector).
-          "${monitoring-platform}/nix/collector-module.nix"
+          monitoring-platform.nixosModules.collector
         ];
         _module.args.commonDotfiles = dotfiles;
         _module.args.unstable = unstable;
@@ -128,13 +146,14 @@
       # -- a test that holds its NTP node down on purpose, to watch the producer wait for a
       # clock it does not have yet.
       #
-      # This is the only place the gate is switched off. It is exercised by the two
-      # monitoringPlatformTests* suites, which are the only nodes that can satisfy it: each
-      # brings its own NTP node and forces this back on. The rpi one, against the real Pi
-      # config, is where the gate's correctness is decided.
+      # This is the only place the gate is switched off. On the real image it is switched back
+      # on by tests/nts-sync.nix (clockGate = true on the rpi5 runs), the one node with a real
+      # time chain to satisfy it; the deployed config's gate settings are read by
+      # tests/upstream-deployed.nix; and upstream's own clock-gate cases
+      # (monitoring-platform-vm-clock-gate*) run it on upstream's minimal machine.
       #
-      # Priority 90 for the same reason as testNodeTimeSyncOff: leave mkForce free for the
-      # suite that must switch it back on.
+      # Priority 90 for the same reason as testNodeTimeSyncOff: leave mkForce free, and let
+      # nts-sync's priority 80 win.
       testNodeClockGateOff = { lib, ... }: {
         services.monitoring-platform.clockGate.enable = lib.mkOverride 90 false;
       };
@@ -209,12 +228,8 @@
       # hosts/rpi5 installs only git, so without this the tests have no way to mint a key. Test
       # nodes only -- the deployed Pi issues its key out-of-band and needs no such tool on PATH.
       #
-      # Inert in the two monitoring-platform suites, which compose this via the rpi node but bring
-      # upstream's own harness with them: that harness points apiKeyFile at its own plaintext
-      # /etc/mp-api-key and beats hosts/rpi5's mkDefault, so the blob below is still provisioned and
-      # simply never read. Harmless, and not worth a switch -- but it does mean the credential
-      # wiring this fixture exists to exercise is under test in the rpi5 and rpi5-x86 producer
-      # checks, not in those two.
+      # The credential wiring this exercises is under test in the rpi5 and rpi5-x86 producer
+      # checks; that the deployed config loads it encrypted at all is tests/upstream-deployed.nix's.
       testNodeCollectorApiKey = { pkgs, config, ... }: {
         environment.systemPackages = [ config.services.monitoring-platform.package ];
         systemd.services.test-mp-api-key = {
@@ -317,7 +332,7 @@
         virtualisation.qemu.options = [ (testRtcBase pkgs.coreutils) ];
       };
       qemuDemoUserModule = ./modules/qemu-demo-user.nix;
-      nixUtilsTests = import "${dotfiles}/nix-utils/tests/lib.nix" {
+      nixUtilsTests = import "${dotfiles}/tests/lib.nix" {
         inherit pkgs;
         machineModules = [
           commonDesktopModule
@@ -337,100 +352,56 @@
           "nix-utils-${name}-driver-interactive" = test.driverInteractive;
         })
         nixUtilsTests;
-      # The monitoring platform's own VM suite on x86: the fast companion to the aarch64 run
-      # below, which stays the one that decides (its SPEC.md 11.1 -- the sandbox assertions
-      # are only meaningful against the systemd the target actually boots, and only the Pi
-      # deploys the service).
+      # The upstream flakes' own checks (upstreamChecksFor) run their NixOS VM tests on
+      # upstream's own MINIMAL machine. How a service fits hosts/rpi5 is this repo's to test, on
+      # the real image: appInstanceTest below for the two e2ee-store apps, and the suites that
+      # run the receiver and collector as deployed (tests/system-metrics.nix,
+      # tests/monitoring-platform-tunnel.nix, ...).
+      # e2ee-store's instance test -- the service, the socket's access control, the admin wrapper
+      # and the sandbox -- for one app on a REAL host image. The app's own `vm` check runs the
+      # same test on upstream's minimal machine; this one boots the config the Pi deploys, so
+      # the sandbox runs on that machine's kernel next to everything else hosts/rpi5 runs.
       #
-      # What this buys, and why it is not redundant with either of the other two runs: the
-      # harness has to give the machine under test a working time source without touching how
-      # it keeps time, and getting that wrong fails at RUNTIME, not evaluation. Upstream's own
-      # synthetic machine runs no time daemon, so its suite cannot exercise that path at all;
-      # ours runs chrony over NTS with `minsources 2` against a four-name server list, which
-      # is what caught a harness that pointed every name at one address (one usable source,
-      # `minsources` unsatisfiable, the clock gate never opening). That property is
-      # arch-independent, so pinning it here means a laptop reproduces it in minutes instead
-      # of it only surfacing on hardware neither CI nor a laptop can emulate.
-      #
-      # The node is rpi5X86QuiescedModule -- the same one every other check in this set uses, and
-      # the x86 twin of the rpiQuiescedSystemModule the aarch64 run below takes. That is the whole
-      # point of a "fast companion": it is only a mirror if it is built from the same host config.
-      #
-      # It was not, until 2026-08-15, and that cost a red CI run. This suite used to get a minimal
-      # node of its own -- upstream's module.nix plus modules/time-sync.nix and nothing else -- which
-      # never composed hosts/rpi5. So when hosts/rpi5 and upstream's own harness both came to define
-      # services.mp-collector.apiKeyFile, the resulting conflict was invisible here and failed only
-      # on aarch64, where the node does compose the deployed config. A mirror that omits the thing
-      # under test reports green for the arch it cannot see.
-      #
-      # The old node's stated reason for existing does not survive the move: it was chosen over
-      # commonDesktopModule because that pulls modules/nix-utils.nix, whose sandboxed `sqlite3`
-      # shadows root's and stops the harness reading the receiver's database. hosts/rpi5 has no such
-      # collision -- nix-utils is on the nixos user's PATH only -- so the objection was always to the
-      # desktop config specifically, and the comment already noted hosts/rpi5 was the better target.
-      monitoringPlatformTestsX86 = import "${monitoring-platform}/nix/tests/lib.nix" {
+      # Taken from the app's own e2ee-store input, so the test and the deployed backend are one
+      # version. The app module is NOT passed: the image already imports it (rpi5HostModules),
+      # and it is an importApply'd function with no key, so a second copy would declare every
+      # option twice. hosts/rpi5 already enables the service.
+      appInstanceTest = { app, flake, title }: { pkgs, machineModule, stateVersion }:
+        flake.inputs.e2ee-store.lib.instanceTest {
+          inherit pkgs;
+          instance = app;
+          machineModules = [
+            machineModule
+            {
+              # The harness sets no node hostName, so without one the rpi config's mkDefault
+              # ties with the framework's.
+              networking.hostName = "${app}-test";
+              system.stateVersion = stateVersion;
+              virtualisation.memorySize = nixpkgs.lib.mkDefault 2048;
+              # Nothing here is about remote access.
+              common.irohSsh.enable = nixpkgs.lib.mkForce false;
+            }
+          ];
+          # The app's own check adds this; it is restated here because upstream does not
+          # export it.
+          extraTestScript = ''
+            with subtest("${app} is what is served"):
+                assert "<title>${title}</title>" in get("/", CLIENT)
+          '';
+        };
+      pwMgrInstanceTest = appInstanceTest { app = "pw-mgr"; flake = pw-mgr; title = "Passwords"; };
+      mediaStoreInstanceTest = appInstanceTest { app = "media-store"; flake = media-store; title = "Media"; };
+      # On rpi5X86QuiescedModule: the x86 twin of the aarch64 runs below, built from the same
+      # host config, for the minutes-not-hours loop.
+      pwMgrInstanceTestX86 = pwMgrInstanceTest {
         inherit pkgs;
-        # Not the repo-level stateVersion: this node is the Pi's config, and stateVersion changes
-        # module defaults. See rpi5StateVersion for why it is read from a file rather than taken
-        # from rpi5Base, which would drag a nixos-raspberrypi eval into every x86 check process.
+        machineModule = rpi5X86QuiescedModule;
         stateVersion = rpi5StateVersion;
-        machineModules = [
-          rpi5X86QuiescedModule
-          {
-            # Same reason as the aarch64 run: the harness sets no node hostName, so without one
-            # the rpi config's mkDefault ties with the framework's.
-            networking.hostName = "monitoring-platform-test";
-            virtualisation.memorySize = nixpkgs.lib.mkDefault 2048;
-            # The tunnel has no credential in a VM so the unit would only skip, but keep the node
-            # deterministic: nothing here is about remote access.
-            common.irohSsh.enable = nixpkgs.lib.mkForce false;
-            # Undo testNodeClockGateOff, which every rpi node inherits via rpi5X86NodeBase. This
-            # suite is the one that tests the gate -- its clock-gate case asserts the gate is on
-            # the unit at all, so an off switch here would make the case fail rather than skip --
-            # and it is also the only one that can satisfy it, because its harness gives the node
-            # a real NTP server.
-            #
-            # Priority 80, not mkForce: it only has to beat testNodeClockGateOff's 90, and
-            # mkForce stays free for upstream cases that switch the gate off themselves
-            # (migration-timeout does, because the gate's ExecStartPre= would inherit its
-            # shortened TimeoutStartSec). Two mkForce values that disagree are an eval error.
-            services.monitoring-platform.clockGate.enable = nixpkgs.lib.mkOverride 80 true;
-          }
-        ];
       };
-      # Every pw-mgr check on x86 (its VM test, its browser and unit tests, and the e2ee-store
-      # ones it reruns), the VM tests against the same node and for the same reasons as
-      # monitoringPlatformTestsX86 above: the fast companion of the aarch64 run, which decides.
-      pwMgrChecksX86 = import "${pw-mgr}/nix/tests" {
+      mediaStoreInstanceTestX86 = mediaStoreInstanceTest {
         inherit pkgs;
-        machineModules = [
-          rpi5X86QuiescedModule
-          {
-            # The harness sets no node hostName, so without one the rpi config's mkDefault
-            # ties with the framework's.
-            networking.hostName = "pw-mgr-test";
-            system.stateVersion = rpi5StateVersion;
-            virtualisation.memorySize = nixpkgs.lib.mkDefault 2048;
-            # Nothing here is about remote access.
-            common.irohSsh.enable = nixpkgs.lib.mkForce false;
-          }
-        ];
-      };
-      # Every media-store check on x86, on the same node and for the same reasons as pw-mgr's.
-      mediaStoreChecksX86 = import "${media-store}/nix/tests" {
-        inherit pkgs;
-        machineModules = [
-          rpi5X86QuiescedModule
-          {
-            # The harness sets no node hostName, so without one the rpi config's mkDefault
-            # ties with the framework's.
-            networking.hostName = "media-store-test";
-            system.stateVersion = rpi5StateVersion;
-            virtualisation.memorySize = nixpkgs.lib.mkDefault 2048;
-            # Nothing here is about remote access.
-            common.irohSsh.enable = nixpkgs.lib.mkForce false;
-          }
-        ];
+        machineModule = rpi5X86QuiescedModule;
+        stateVersion = rpi5StateVersion;
       };
       dohStamps = import ./lib/doh-stamps.nix { lib = nixpkgs.lib; };
       ntsServers = import ./lib/nts-servers.nix { lib = nixpkgs.lib; };
@@ -443,19 +414,19 @@
       # harness. Every consumer composes this list instead (mkRpi5 for the deployed
       # system, rpiNodeBase for the test nodes), so no path can lose a declaration.
       rpi5HostModules = [
-        "${monitoring-platform}/nix/module.nix"
+        monitoring-platform.nixosModules.default
         # The on-host forwarding collector. A separate module from the receiver upstream
         # because the two units are deliberate opposites -- the receiver refuses to start
         # until the clock is good, the collector must be running BEFORE anything can step it
         # -- and this host runs both.
-        "${monitoring-platform}/nix/collector-module.nix"
+        monitoring-platform.nixosModules.collector
         # The password manager's backend. Composed here for the same reason as the receiver:
         # hosts/rpi5 sets its options, and an `imports` entry cannot name an input.
-        "${pw-mgr}/nix/module.nix"
+        pwMgrModule
         # The media library, for the same reason. It runs on the same backend as pw-mgr, each
         # app on its own pin of e2ee-store: e2ee-store's nix/lib.nix declares no option of its
         # own, so the two pins never meet (e2ee-store-pins checks that they can differ).
-        "${media-store}/nix/module.nix"
+        mediaStoreModule
         irohPipeModule
         timeSyncSettings
         ./hosts/rpi5/configuration.nix
@@ -796,7 +767,7 @@
       # The dotfiles nix-utils suite on the real rpi config and kernel as the
       # real Pi user: the sandbox cases (userns/seccomp/bubblewrap) are
       # kernel-dependent, and the Pi runs a custom trimmed kernel.
-      rpiNixUtilsTests = import "${dotfiles}/nix-utils/tests/lib.nix" {
+      rpiNixUtilsTests = import "${dotfiles}/tests/lib.nix" {
         pkgs = pkgsRpi;
         machineModules = [
           rpiSystemModule
@@ -815,74 +786,17 @@
         ];
         user = "nixos";
       };
-      # The monitoring platform's own VM suite, run against the REAL rpi config. Its
-      # repo ships the same cases against a synthetic machine, but calls that the
-      # weaker run on purpose: the assertions are about systemd sandboxing
-      # (RestrictAddressFamilies, SystemCallFilter, ProtectSystem=strict), whose
-      # semantics depend on the systemd version the target actually boots, so the
-      # consumer-side run is the one that decides whether the hardening is correct
-      # (its SPEC.md 11.1). Only the Pi deploys the service, hence no x86 variant.
-      # Cases: `platform` runs the lightweight ones (readiness, ingest, socket-access,
-      # hardening) as subtests on one VM; restart/ordering/crash-recovery get their own.
-      monitoringPlatformTestsRpi = import "${monitoring-platform}/nix/tests/lib.nix" {
+      # The apps' instance tests on the real rpi image with the Pi's nixpkgs: the runs that
+      # decide, on the exact Pi kernel.
+      pwMgrInstanceTestRpi = pwMgrInstanceTest {
         pkgs = pkgsRpi;
-        machineModules = [
-          rpiQuiescedSystemModule
-          {
-            # Same reason as rpiNixUtilsTests: the harness sets no node hostName, so
-            # without one the rpi config's mkDefault ties with the framework's.
-            networking.hostName = "monitoring-platform-test";
-            system.stateVersion = rpi5Base.config.system.stateVersion;
-            virtualisation.memorySize = nixpkgs.lib.mkDefault 2048;
-            # The tunnel has no credential in a VM so the unit would only skip, but
-            # keep the node deterministic: nothing here is about remote access.
-            common.irohSsh.enable = nixpkgs.lib.mkForce false;
-            # Undo testNodeClockGateOff, which every other rpi node inherits from
-            # rpiNodeBase. This suite is the one that tests the gate -- its clock-gate case
-            # asserts the gate is on the unit at all, so an off switch here would make the
-            # case fail rather than skip -- and it is also the only one that can satisfy the
-            # gate, because its harness gives the node a real NTP server.
-            #
-            # Priority 80 for the same reason as the x86 suite: beat testNodeClockGateOff's 90,
-            # but leave mkForce to upstream cases that switch the gate off (migration-timeout).
-            services.monitoring-platform.clockGate.enable = nixpkgs.lib.mkOverride 80 true;
-          }
-        ];
+        machineModule = rpiQuiescedSystemModule;
+        stateVersion = rpi5Base.config.system.stateVersion;
       };
-      # Every pw-mgr check, the VM tests against the REAL rpi config, for the reason given on
-      # monitoringPlatformTestsRpi: their sandbox assertions only decide anything against the
-      # systemd the Pi boots, so this consumer-side run is the one that counts. An attrset of
-      # derivations, one per check; appCheckNames maps it into the check sets.
-      pwMgrChecksRpi = import "${pw-mgr}/nix/tests" {
+      mediaStoreInstanceTestRpi = mediaStoreInstanceTest {
         pkgs = pkgsRpi;
-        machineModules = [
-          rpiQuiescedSystemModule
-          {
-            # Same reason as rpiNixUtilsTests: the harness sets no node hostName, so
-            # without one the rpi config's mkDefault ties with the framework's.
-            networking.hostName = "pw-mgr-test";
-            system.stateVersion = rpi5Base.config.system.stateVersion;
-            virtualisation.memorySize = nixpkgs.lib.mkDefault 2048;
-            # Nothing here is about remote access.
-            common.irohSsh.enable = nixpkgs.lib.mkForce false;
-          }
-        ];
-      };
-      # Every media-store check, the VM tests against the REAL rpi config, for pw-mgr's reason.
-      mediaStoreChecksRpi = import "${media-store}/nix/tests" {
-        pkgs = pkgsRpi;
-        machineModules = [
-          rpiQuiescedSystemModule
-          {
-            # Same reason as rpiNixUtilsTests: the harness sets no node hostName, so
-            # without one the rpi config's mkDefault ties with the framework's.
-            networking.hostName = "media-store-test";
-            system.stateVersion = rpi5Base.config.system.stateVersion;
-            virtualisation.memorySize = nixpkgs.lib.mkDefault 2048;
-            # Nothing here is about remote access.
-            common.irohSsh.enable = nixpkgs.lib.mkForce false;
-          }
-        ];
+        machineModule = rpiQuiescedSystemModule;
+        stateVersion = rpi5Base.config.system.stateVersion;
       };
       # The trigger-semantics regression test for the 2026-07-27 outage, on the REAL rpi
       # config (exact Pi kernel, live doh egress rules, live firewall -- so the setup
@@ -964,6 +878,8 @@
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         inherit dohStamps ntsServers;
+        # The receiver's clock gate through the deployed time chain; see the file.
+        clockGate = true;
         machineModule = { ... }: {
           imports = [ rpiConnectivitySystemModule ./modules/time-sync.nix ];
           common.connectivityFallback.bootGrace = "3h";
@@ -1076,25 +992,24 @@
       dropKvm = test: if test ? overrideTestDerivation then test.overrideTestDerivation (old: {
         requiredSystemFeatures = builtins.filter (f: f != "kvm") old.requiredSystemFeatures;
       }) else test;
-      # An e2ee-store app's checks (pw-mgr's, media-store's) under their check names: its VM
-      # test keeps the app's bare name, the rest get prefixed. The same names on both arches,
-      # like monitoring-platform's.
-      appCheckNames = app: checks: nixpkgs.lib.mapAttrs'
+      # An upstream flake's own checks (its `lib.checksFor`) under names that say whose they
+      # are: each is prefixed with the input's name, except one already named after it
+      # (iroh-pipe's package). Generic machines, not a host config: they test the program,
+      # and this repo's own tests test it as the hosts deploy it. The same names on both
+      # arches -- checks are per-system attrsets -- so a name still identifies one test.
+      # Lint gates are not in `checksFor`; they run in each upstream's own CI.
+      upstreamChecks = input: checks: nixpkgs.lib.mapAttrs'
         (name: check: nixpkgs.lib.nameValuePair
-          (if name == "vm" then app else "${app}-${name}")
+          (if name == input then name else "${input}-${name}")
           check)
         checks;
-      # iroh-pipe's own checks (lib.checksFor) built with the given package set -- the same one
-      # irohPipeFor builds the deployed package with -- under names that say whose they are:
-      # the package keeps its name, the VM tests (vm-ssh, vm-unix) get prefixed. Generic
-      # nodes, not a host config: they test the package, and tests/iroh-ssh.nix and the
-      # tunnel suites test it as the hosts deploy it. Its fmt and clippy gates run in its own
-      # CI only.
-      irohPipeChecks = pkgs: nixpkgs.lib.mapAttrs'
-        (name: check: nixpkgs.lib.nameValuePair
-          (if name == "iroh-pipe" then name else "iroh-pipe-${name}")
-          check)
-        (iroh-pipe.lib.checksFor pkgs);
+      # Every upstream flake's checks with one package set, and the apps' instance tests on the
+      # real image built with the same one.
+      upstreamChecksFor = pkgs:
+        upstreamChecks "iroh-pipe" (iroh-pipe.lib.checksFor pkgs)
+        // upstreamChecks "monitoring-platform" (monitoring-platform.lib.checksFor pkgs)
+        // upstreamChecks "pw-mgr" (pw-mgr.lib.checksFor pkgs)
+        // upstreamChecks "media-store" (media-store.lib.checksFor pkgs);
       # All aarch64 (Raspberry Pi 5) checks in one place. Add new rpi tests here;
       # CI builds the aggregate below, so the workflow never needs editing.
       aarch64TestResults = builtins.mapAttrs (_: dropKvm) ({
@@ -1123,7 +1038,7 @@
         firewall = firewallTestRpi;
         iroh-ssh = irohSshTestRpi;
         # Not "monitoring-platform-tunnel": the monitoring-platform-* names in this
-        # set are upstream's own suite, mapped in below, and this is not one of them.
+        # set are upstream's own checks (upstreamChecksFor), and this is not one of them.
         mp-tunnel = mpTunnelTestRpi;
         # Our end-to-end runs of the iroh path in front of pw-mgr and media-store, and of
         # media-store's S3 settings; upstream's checks are mapped in below.
@@ -1140,18 +1055,12 @@
       } // (nixpkgs.lib.mapAttrs'
         (name: test: nixpkgs.lib.nameValuePair "nix-utils-${name}" test)
         rpiNixUtilsTests)
-      // appCheckNames "pw-mgr" pwMgrChecksRpi
-      // appCheckNames "media-store" mediaStoreChecksRpi
-      // irohPipeChecks pkgsRpi
-      # The harness's `platform` key is its shared-VM run, so it takes the bare name
-      # and the isolated cases get suffixed. dropKvm applies because these are inside
-      # the mapAttrs argument: upstream only drops it in its own nix/tests/default.nix,
-      # which we do not import.
-      // (nixpkgs.lib.mapAttrs'
-        (name: test: nixpkgs.lib.nameValuePair
-          (if name == "platform" then "monitoring-platform" else "monitoring-platform-${name}")
-          test)
-        monitoringPlatformTestsRpi)) // {
+      # Inside the dropKvm mapAttrs, so the upstream VM tests schedule on the KVM-less runner too.
+      // upstreamChecksFor pkgsRpi
+      // {
+        pw-mgr = pwMgrInstanceTestRpi;
+        media-store = mediaStoreInstanceTestRpi;
+      }) // {
         # Pure build check, no VM: every module in hosts/rpi5/required-modules.txt
         # exists in the Pi kernel (see modules/required-kernel-modules.nix). Kept
         # outside the dropKvm mapAttrs since it isn't a runTest derivation.
@@ -1270,7 +1179,7 @@
       # still the one that decides -- its sandbox cases (userns/seccomp/bubblewrap) are
       # kernel-dependent and the Pi runs a trimmed kernel -- but this one catches
       # config-level breakage (the user's package env, PATH, sudo) in minutes.
-      rpi5X86NixUtilsTests = import "${dotfiles}/nix-utils/tests/lib.nix" {
+      rpi5X86NixUtilsTests = import "${dotfiles}/tests/lib.nix" {
         inherit pkgs;
         machineModules = [
           rpi5X86SystemModule
@@ -1449,6 +1358,7 @@
         rpi5-x86-nts-sync = rpi5X86Test ./tests/nts-sync.nix {
           machineModule = rpi5X86LongRunModule;
           inherit dohStamps ntsServers;
+          clockGate = true;
         };
       } // (nixpkgs.lib.mapAttrs'
         (name: test: nixpkgs.lib.nameValuePair "rpi5-x86-nix-utils-${name}" test)
@@ -1472,22 +1382,14 @@
         monitoring-iroh-ssh = monitoringIrohSshTest;
         connectivity-fallback-timing = connectivityFallbackTimingTest;
       }
-      # Same renaming as the aarch64 set: the harness's `platform` key is its shared-VM run,
-      # so it takes the bare name and the isolated cases get suffixed. The names collide with
-      # the aarch64 ones by design -- checks are per-system attrsets and doh/system/firewall
-      # already do the same -- so a check name still identifies one test, on both arches.
-      // (nixpkgs.lib.mapAttrs'
-        (name: test: nixpkgs.lib.nameValuePair
-          (if name == "platform" then "monitoring-platform" else "monitoring-platform-${name}")
-          test)
-        monitoringPlatformTestsX86)
-      # Upstream's pw-mgr and media-store checks, under their aarch64 twins' names for the
-      # same reason.
-      // appCheckNames "pw-mgr" pwMgrChecksX86
-      // appCheckNames "media-store" mediaStoreChecksX86
-      # iroh-pipe's, built with the x86 hosts' nixpkgs. Both x86 hosts deploy it, so it rides
-      # this leg for scheduling, like monitoring-iroh-ssh above.
-      // irohPipeChecks pkgs);
+      # The upstream flakes' checks with the x86 hosts' nixpkgs, and the apps' instance tests on
+      # the rpi5 image, under their aarch64 twins' names. Here for scheduling: iroh-pipe is
+      # deployed by both x86 hosts too, the rest only by the Pi.
+      // upstreamChecksFor pkgs
+      // {
+        pw-mgr = pwMgrInstanceTestX86;
+        media-store = mediaStoreInstanceTestX86;
+      });
 
       # NOT CI COVERAGE. Everything from here down that runs on commonDesktopModule exists
       # only to back a <name>-driver / -driver-interactive package below: they are the
@@ -1618,7 +1520,7 @@
       e2eeStorePinsEval =
         let
           secondPin = builtins.path {
-            path = import "${media-store}/nix/e2ee-store.nix";
+            path = media-store.inputs.e2ee-store.outPath;
             name = "e2ee-store-second-pin";
           };
           thirdApp = { config, lib, pkgs, ... }:
@@ -1685,6 +1587,18 @@
       # it would be an evaluation error rather than a `false`. The check still reports which
       # hosts it covered, so rpi5 dropping the feature shows up as a check that asserted nothing
       # instead of as a pass.
+      # The deployed rpi5 config, read for what every VM-test node switches off to be testable (the
+      # receiver's clock gate, the collector's encrypted key and tunnel) and for the packages the
+      # upstream checks tested being the ones the Pi deploys. See the file's header.
+      upstreamDeployedTest = import ./tests/upstream-deployed.nix {
+        inherit pkgs;
+        host = rpi5Base;
+        tested = {
+          monitoring-platform = monitoring-platform.lib.checksFor pkgsRpi;
+          pw-mgr = pw-mgr.lib.checksFor pkgsRpi;
+          media-store = media-store.lib.checksFor pkgsRpi;
+        };
+      };
       thingspeakDeployedTest = import ./tests/thingspeak-deployed.nix {
         inherit pkgs;
         hosts.rpi5 = rpi5Base;
@@ -1868,7 +1782,7 @@
       };
       # Same dotfiles suite as the nix-utils driver packages, on the real host
       # config as the real primary user (the suite needs no sudo).
-      anyaFeherLaptopNixUtilsTests = import "${dotfiles}/nix-utils/tests/lib.nix" {
+      anyaFeherLaptopNixUtilsTests = import "${dotfiles}/tests/lib.nix" {
         inherit pkgs;
         machineModules = [
           anyaFeherLaptopDesktopNode
@@ -1938,6 +1852,7 @@
         time-sync-deployed = timeSyncDeployedTest;
         time-sync-assertions = timeSyncAssertionsTest;
         thingspeak-deployed = thingspeakDeployedTest;
+        upstream-deployed = upstreamDeployedTest;
         qemu-graphical-eval = qemuGraphicalEval;
         e2ee-store-pins = e2eeStorePinsEval;
         upgrade-plan-parse = upgradePlanParseTest;

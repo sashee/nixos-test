@@ -1,6 +1,10 @@
 # The ceiling should stay above the sum of the waits inside the test, so a slow run fails on the
 # subtest that was slow rather than on the global deadline.
-{ nixpkgs, pkgs, stateVersion, machineModule, dohStamps, ntsServers, globalTimeout ? 1200 }:
+#
+# clockGate: also run the monitoring receiver's clock gate through the same chain (see gateTempo
+# below). Only for hosts that deploy the receiver -- the rpi5 config -- since it is that config's
+# own unit graph and time stack the gate has to work with.
+{ nixpkgs, pkgs, stateVersion, machineModule, dohStamps, ntsServers, globalTimeout ? 1200, clockGate ? false }:
 
 # The whole time chain, on the real host config: correction service -> DNS -> chrony over NTS.
 #
@@ -46,6 +50,55 @@
 
 let
   lib = nixpkgs.lib;
+
+  # The monitoring receiver's clock gate, on. Every other test node switches it off
+  # (testNodeClockGateOff in flake.nix: they have no time source to satisfy it), and upstream's
+  # own clock-gate cases run on upstream's minimal machine. So this is the one run where the gate
+  # meets the deployed time stack: chrony over NTS, behind time-correction, from a clock years out.
+  #
+  # Priority 80 to beat testNodeClockGateOff's 90. maxPolls is a TEMPO change, like the drift-file
+  # interval on nodes.machine: the deployed 60 polls hold every boot of a host that cannot sync for
+  # five minutes before the first retry, and this test boots three times. Six polls keep every part
+  # of the mechanism -- fail-closed, retried after RestartSec with no start limit, opening only on
+  # a disciplined clock -- at a sixth of the wait. That the deployed timings fit together
+  # (TimeoutStartSec above the poll budget) is tests/upstream-deployed.nix's.
+  gateTempo = { lib, ... }: {
+    services.monitoring-platform.clockGate = {
+      enable = lib.mkOverride 80 true;
+      maxPolls = 6;
+    };
+  };
+  # The receiver's journal and state, read the same way by both subtests below.
+  gateHeld = lib.optionalString clockGate ''
+    with subtest("the receiver is held by its clock gate, and keeps retrying"):
+        # No time source is reachable yet, so the kernel's error estimate sits at its ceiling and
+        # the gate refuses. Fail-closed: the unit is not active, the socket is not there.
+        machine.wait_until_succeeds(
+            "journalctl -b -u monitoring-platform.service -o cat"
+            " | grep -q 'clock not synchronized after'",
+            timeout=300,
+        )
+        machine.fail("systemctl is-active --quiet monitoring-platform.service")
+        machine.fail("test -e /run/monitoring-platform/monitoring-platform.sock")
+        # And it tries again rather than staying failed: a Pi that boots without a network must
+        # start monitoring by itself once the network is back, with no start limit to give up at.
+        machine.wait_until_succeeds(
+            "test \"$(systemctl show -p NRestarts --value monitoring-platform.service)\" -ge 1",
+            timeout=300,
+        )
+  '';
+  gateOpens = lib.optionalString clockGate ''
+    with subtest("the receiver starts once chrony has disciplined the clock"):
+        # The other half: the same gate opens on the deployed chain's result -- time-correction's
+        # step, then chrony over NTS clearing the kernel's unsynchronised state -- on its next
+        # retry. Worst case one RestartSec plus three good polls.
+        machine.wait_until_succeeds(
+            "systemctl is-active --quiet monitoring-platform.service", timeout=300
+        )
+        machine.succeed("test -S /run/monitoring-platform/monitoring-platform.sock")
+        journal = machine.succeed("journalctl -b -u monitoring-platform.service -o cat")
+        assert "clock synchronized" in journal, journal[-3000:]
+  '';
 
   # The subset of lib/nts-servers.nix this test points at. Two, because `minsources 2` needs
   # two selectable sources: a third unreachable name would only add resolution delay, and the
@@ -236,7 +289,7 @@ nixpkgs.lib.nixos.runTest {
   };
 
   nodes.machine = { lib, ... }: {
-    imports = [ machineModule ];
+    imports = [ machineModule ] ++ lib.optional clockGate gateTempo;
 
     networking.hostName = "nts-sync-test";
 
@@ -549,6 +602,7 @@ nixpkgs.lib.nixos.runTest {
         # here would be an assertion about a feature that host does not have.
         machine.fail(f"test -e {MARKER}")
 
+    ${gateHeld}
     with subtest("with the clock years out, nothing resolves"):
         # The deadlock the correction service exists to break, demonstrated rather than assumed.
         # set_clock restarts dnscrypt-proxy, which is what makes the failure below deterministic
@@ -625,6 +679,7 @@ nixpkgs.lib.nixos.runTest {
             assert own[0].startswith("server "), f"{host} became a pool: {own[0]}"
             assert own[0].split()[-1] == "nts", f"{host} is not authenticated: {own[0]}"
 
+    ${gateOpens}
     with subtest("a clock already inside certificate validity is left alone"):
         # The program's only stand-down rule, on the node where the clock is genuinely right. It
         # needs no help from the kernel's STA_UNSYNC: a synchronised clock is inside the validity

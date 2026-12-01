@@ -78,12 +78,15 @@ in
 # the *producer* (system-metrics.service); it used to be called the collector, back when it posted
 # to the receiver directly.
 #
-# Scope. The collector's own behaviour -- its sandbox, its unit ordering against the time daemons,
-# its buffering across a receiver restart, its step detection -- belongs to upstream's suite,
-# which this repo already runs against the same host configs (the monitoring-platform-* checks).
-# What is only testable here is the seam: that OUR producer targets the collector and nothing
-# else, that it can reach it, and that the deployed consequence of that hop -- no clock gate --
-# preserves the pre-sync samples the gate used to discard.
+# Scope. The collector's own behaviour -- its unit ordering against the time daemons, its
+# buffering across a receiver restart, its step detection -- belongs to upstream's suite (the
+# monitoring-platform-vm-* checks), which runs on upstream's own minimal machine. What is only
+# testable here is the seam: that OUR producer targets the collector and nothing else, that it
+# can reach it, and that the deployed consequence of that hop -- no clock gate -- preserves the
+# pre-sync samples the gate used to discard. Plus the one property of the receiver's and the
+# collector's own that depends on the machine rather than the program: that their sandboxes hold
+# on the deployed image (its own subtest, near the end). How the deployed config wires them is
+# tests/upstream-deployed.nix's.
 
 nixpkgs.lib.nixos.runTest {
   name = "system-metrics";
@@ -1034,6 +1037,41 @@ nixpkgs.lib.nixos.runTest {
         ntp.succeed("systemctl start chronyd.service")
         machine.succeed("systemctl restart systemd-timesyncd.service")
         machine.wait_for_file(MARKER)
+
+    with subtest("the receiver's and the collector's sandboxes hold on this kernel"):
+        # Upstream's own hardening and collector cases make these same assertions, but on
+        # upstream's minimal machine (the monitoring-platform-vm-* checks). This is the same
+        # read on the deployed image: the Pi's own kernel on the aarch64 run, with everything
+        # else hosts/rpi5 runs beside it. A syscall filter that kills on this kernel only shows
+        # as SIGSYS in the journal and a restart, which Restart=on-failure turns into a service
+        # that merely looks flaky.
+        #
+        # Before the next subtest, which stops and starts the collector by hand, so the restart
+        # count and the journal here cover only what the services did on their own.
+        collect()
+        units = {
+            # The receiver's markers are upstream's hardening case's; the collector's are its
+            # collector case's, which leaves out "Operation not permitted".
+            "monitoring-platform.service": ["seccomp", "Operation not permitted", "SIGSYS", "signal=SYS"],
+            "mp-collector.service": ["seccomp", "SIGSYS", "signal=SYS"],
+        }
+        ignored = machine.succeed("journalctl -b --no-pager | grep -F 'Unknown key' || true")
+        for unit, markers in units.items():
+            restarts = machine.succeed(f"systemctl show {unit} -p NRestarts --value").strip()
+            assert restarts == "0", f"{unit} restarted {restarts} times"
+            journal = machine.succeed(f"journalctl -b -u {unit} --no-pager")
+            for marker in markers:
+                assert marker not in journal, (
+                    f"{marker!r} in {unit}'s journal: the sandbox denies it something on this "
+                    f"machine:\n{journal}"
+                )
+            # A directive in the wrong section is dropped with only this warning.
+            assert unit.removesuffix(".service") not in ignored, (
+                f"systemd ignored a directive in {unit}:\n{ignored}"
+            )
+            for prop, want in [("NoNewPrivileges", "yes"), ("ProtectSystem", "strict")]:
+                got = machine.succeed(f"systemctl show {unit} -p {prop} --value").strip()
+                assert got == want, f"{unit}: {prop}={got!r}, expected {want!r}"
 
     with subtest("a collector that is down fails the run instead of skipping it"):
         # There is deliberately no ConditionPathExists on the socket: a condition would mark

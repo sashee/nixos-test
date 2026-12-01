@@ -3,7 +3,7 @@ let
   inherit (pkgs.stdenv.hostPlatform) system;
   stable   = import nixpkgs-stable   { inherit system; config.allowUnfree = true; };
   unstable = import nixpkgs-unstable { inherit system; config.allowUnfree = true; };
-  nixUtils = import "${dotfiles}/nix-utils/lib.nix" {
+  nixUtils = import "${dotfiles}/lib.nix" {
     pkgs  = stable;
     inherit unstable;
     nixgl = null;
@@ -225,12 +225,11 @@ in
   # unreadable blob is louder still: it fails this unit at start, and every producer on the host
   # posts through it.
   #
-  # mkDefault because upstream's own VM harness (nix/tests/lib.nix) sets this option too, at normal
-  # priority, for the nodes that compose this host config -- it issues a key of its own and points
-  # the collector at a plaintext /etc/mp-api-key. The option is single-valued, so two normal
-  # priorities are a hard evaluation error rather than a merge, and the harness that provisions the
-  # key is the one that has to win. Nothing but a harness ever defines it, so on the deployed Pi
-  # this is still the only definition and the rendered unit is unchanged.
+  # mkDefault so a test harness can point the collector at a key of its own without mkForce. The
+  # option is single-valued, so two normal priorities would be a hard evaluation error. Upstream's
+  # VM harness used to do exactly that on this config; it now runs on its own machine, and nothing
+  # else defines the option, so on the deployed Pi this is the only definition.
+  # tests/upstream-deployed.nix checks it is still loaded encrypted from here.
   services.mp-collector.apiKeyFile = lib.mkDefault "/etc/credentials/mp-collector/mp-api-key";
 
   # The two ends of the hop above (see modules/monitoring-platform-tunnel.nix). The server half
