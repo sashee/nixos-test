@@ -1,7 +1,7 @@
 { pkgs, unstable, commonDotfiles, ... }:
 
 let
-  nixUtils = import "${commonDotfiles}/nix-utils/lib.nix" {
+  nixUtils = import "${commonDotfiles}/lib.nix" {
     inherit pkgs unstable;
     nixgl = null;
   };

@@ -3,8 +3,9 @@
 # The media library's storage settings as hosts/rpi5 deploys them (spec/features/media-store): the
 # tracks go to the "s3" backend alone, and writes into the database keep 2 GiB free.
 #
-# Upstream's checks boot media-store on this config with testNodeMediaStoreS3's placeholder
-# credential, which nothing answers, so none of them sees a track reach S3. Here the placeholder is
+# The instance test on this config (appInstanceTest in flake.nix, checks `media-store`) boots
+# media-store with testNodeMediaStoreS3's placeholder credential, which nothing answers, so it never
+# sees a track reach S3; upstream's own checks run on a minimal machine with no S3 settings at all. Here the placeholder is
 # replaced the way the operator does it (hosts/rpi5: encrypt with the backend's name, restart), with
 # one for a one-node Garage behind nginx for TLS on the same machine -- the shape of e2ee-store's
 # own nix/tests/s3.nix, which runs the module's offloading in depth on a `demo` instance.
@@ -264,6 +265,17 @@ nixpkgs.lib.nixos.runTest {
         assert int(logged[-1]) - 2 * 1000 == 2 * 1024**3, logged
         # The tracks play on.
         machine.succeed(f"{API} -f -o /dev/null http://localhost/api/v1/blobs/{track}")
+
+    with subtest("the sandbox held through all of it"):
+        # e2ee-store's instance test asserts the same on every machine it runs on, but its S3 is the
+        # placeholder nothing answers, so the code path that actually talks TLS to S3 -- the one
+        # the S3 settings open AF_INET for -- never runs under the sandbox there. It just did here.
+        # Before the next subtest, which makes the unit fail on purpose.
+        restarts = machine.succeed("systemctl show media-store.service -p NRestarts --value").strip()
+        assert restarts == "0", f"media-store restarted {restarts} times"
+        journal = machine.succeed("journalctl -b -u media-store.service --no-pager")
+        for marker in ["seccomp", "Operation not permitted", "SIGSYS", "signal=SYS"]:
+            assert marker not in journal, f"{marker!r} in media-store's journal:\n{journal}"
 
     with subtest("without its credential the service fails, it is not skipped"):
         # hosts/rpi5 relies on this: a failing unit is reported, a skipped one is not.
