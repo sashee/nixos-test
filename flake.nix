@@ -30,9 +30,18 @@
       url = "github:sashee/media-store";
       flake = false;
     };
+    # The iroh tunnels' binaries: ssh, the monitoring and ThingSpeak hops, pw-mgr, media-store.
+    # Used by source -- package.nix is built with each host's own nixpkgs (irohPipeFor) and its
+    # checks run with those same package sets (lib.checksFor) -- so nothing here uses what the
+    # flake builds with the nixpkgs it follows. The follows only keeps a second nixpkgs out of
+    # the lock.
+    iroh-pipe = {
+      url = "github:sashee/iroh-pipe";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = { nixpkgs, nixpkgs-unstable, dotfiles, nixos-raspberrypi, monitoring-platform, pw-mgr, media-store, ... }:
+  outputs = { nixpkgs, nixpkgs-unstable, dotfiles, nixos-raspberrypi, monitoring-platform, pw-mgr, media-store, iroh-pipe, ... }:
     let
       system = "x86_64-linux";
       stateVersion = nixpkgs.lib.trivial.release;
@@ -41,8 +50,26 @@
         inherit system;
         config.allowUnfree = true;
       };
+      # iroh-pipe built with the given package set: the host's own, so the Pi gets it from
+      # nixos-raspberrypi's nixpkgs like everything else it runs. The flake's own packages are
+      # built with the nixpkgs it follows, which is only the x86 hosts'.
+      #
+      # Tests off. They run as the iroh-pipe-* checks, built with these same package sets, and
+      # the Pi builds this itself during its nightly upgrade, where a disk stall can outlast
+      # the 5s bounds some of them assert and fail the upgrade over nothing.
+      irohPipeFor = pkgs:
+        (pkgs.callPackage "${iroh-pipe}/package.nix" { }).overrideAttrs { doCheck = false; };
+      # The same, as the `irohPipe` module argument modules/iroh-ssh.nix and the iroh tunnel
+      # modules take. Every host composition imports it (commonDesktopHostModule,
+      # rpi5HostModules, anyaFeherLaptopHostModule); keyed, so a composition that reaches it
+      # twice still defines the argument once.
+      irohPipeModule = { pkgs, ... }: {
+        key = "nixos-test#irohPipeModule";
+        _module.args.irohPipe = irohPipeFor pkgs;
+      };
       commonDesktopHostModule = { config, ... }: {
         imports = [
+          irohPipeModule
           timeSyncSettings
           ./modules/common-desktop.nix
           # TEMPORARY. The measurement receiver is a Pi feature; it is composed in here so the
@@ -429,6 +456,7 @@
         # app on its own pin of e2ee-store: e2ee-store's nix/lib.nix declares no option of its
         # own, so the two pins never meet (e2ee-store-pins checks that they can differ).
         "${media-store}/nix/module.nix"
+        irohPipeModule
         timeSyncSettings
         ./hosts/rpi5/configuration.nix
       ];
@@ -454,7 +482,7 @@
       # host config sets belong in this imports list too, for the reason spelled out
       # on rpi5HostModules.
       anyaFeherLaptopHostModule = { ... }: {
-        imports = [ ./hosts/anya-feher-laptop/configuration.nix timeSyncSettings ];
+        imports = [ ./hosts/anya-feher-laptop/configuration.nix irohPipeModule timeSyncSettings ];
         _module.args.commonDotfiles = dotfiles;
         _module.args.unstable = unstable;
       };
@@ -742,6 +770,7 @@
         nixpkgs = nixrpi;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
+        inherit irohPipeModule;
       };
       # Tests that plainly disable common.* toggles conflict with the rpi
       # config's explicit autoUpgrade.enable = true; the force-off masks both
@@ -980,7 +1009,7 @@
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
-        inherit dohStamps;
+        inherit dohStamps irohPipeFor;
       };
       # The one suite that switches testNodeMpTunnelOff back on, because it is the
       # one that brings a relay and a discovery domain with it.
@@ -989,7 +1018,7 @@
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
-        inherit dohStamps;
+        inherit dohStamps irohPipeFor;
       };
       # The password manager's iroh path end to end, with a relay and a discovery domain.
       pwMgrTunnelTestRpi = import ./tests/e2ee-store-tunnel.nix {
@@ -997,7 +1026,7 @@
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
-        inherit dohStamps;
+        inherit dohStamps irohPipeFor;
         app = "pw-mgr";
       };
       # The media library's, the same test.
@@ -1006,7 +1035,7 @@
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
-        inherit dohStamps;
+        inherit dohStamps irohPipeFor;
         app = "media-store";
       };
       # The media library's deployed storage settings against an S3 in the VM.
@@ -1035,6 +1064,7 @@
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
+        inherit irohPipeFor;
       };
       # Nix only exposes /dev/kvm in the sandbox based on the daemon's system-features
       # (auto-set from the host's /dev/kvm), NOT a derivation's requiredSystemFeatures.
@@ -1054,6 +1084,17 @@
           (if name == "vm" then app else "${app}-${name}")
           check)
         checks;
+      # iroh-pipe's own checks (lib.checksFor) built with the given package set -- the same one
+      # irohPipeFor builds the deployed package with -- under names that say whose they are:
+      # the package keeps its name, the VM tests (vm-ssh, vm-unix) get prefixed. Generic
+      # nodes, not a host config: they test the package, and tests/iroh-ssh.nix and the
+      # tunnel suites test it as the hosts deploy it. Its fmt and clippy gates run in its own
+      # CI only.
+      irohPipeChecks = pkgs: nixpkgs.lib.mapAttrs'
+        (name: check: nixpkgs.lib.nameValuePair
+          (if name == "iroh-pipe" then name else "iroh-pipe-${name}")
+          check)
+        (iroh-pipe.lib.checksFor pkgs);
       # All aarch64 (Raspberry Pi 5) checks in one place. Add new rpi tests here;
       # CI builds the aggregate below, so the workflow never needs editing.
       aarch64TestResults = builtins.mapAttrs (_: dropKvm) ({
@@ -1101,6 +1142,7 @@
         rpiNixUtilsTests)
       // appCheckNames "pw-mgr" pwMgrChecksRpi
       // appCheckNames "media-store" mediaStoreChecksRpi
+      // irohPipeChecks pkgsRpi
       # The harness's `platform` key is its shared-VM run, so it takes the bare name
       # and the isolated cases get suffixed. dropKvm applies because these are inside
       # the mapAttrs argument: upstream only drops it in its own nix/tests/default.nix,
@@ -1351,20 +1393,20 @@
         };
         rpi5-x86-iroh-ssh = rpi5X86Test ./tests/iroh-ssh.nix {
           machineModule = rpi5X86SystemModule;
-          inherit dohStamps;
+          inherit dohStamps irohPipeFor;
         };
         rpi5-x86-mp-tunnel = rpi5X86Test ./tests/monitoring-platform-tunnel.nix {
           machineModule = rpi5X86SystemModule;
-          inherit dohStamps;
+          inherit dohStamps irohPipeFor;
         };
         rpi5-x86-pw-mgr-tunnel = rpi5X86Test ./tests/e2ee-store-tunnel.nix {
           machineModule = rpi5X86SystemModule;
-          inherit dohStamps;
+          inherit dohStamps irohPipeFor;
           app = "pw-mgr";
         };
         rpi5-x86-media-store-tunnel = rpi5X86Test ./tests/e2ee-store-tunnel.nix {
           machineModule = rpi5X86SystemModule;
-          inherit dohStamps;
+          inherit dohStamps irohPipeFor;
           app = "media-store";
         };
         rpi5-x86-media-store-s3 = rpi5X86Test ./tests/media-store-s3.nix {
@@ -1378,6 +1420,7 @@
         # matters for iterating on it, and its aarch64 twin gets the longer ceiling.
         rpi5-x86-thingspeak = rpi5X86Test ./tests/thingspeak.nix {
           machineModule = rpi5X86SystemModule;
+          inherit irohPipeFor;
         };
         rpi5-x86-restic = rpi5X86Test ./tests/restic.nix {
           commonDesktopModule = rpi5X86QuiescedModule;
@@ -1441,7 +1484,10 @@
       # Upstream's pw-mgr and media-store checks, under their aarch64 twins' names for the
       # same reason.
       // appCheckNames "pw-mgr" pwMgrChecksX86
-      // appCheckNames "media-store" mediaStoreChecksX86);
+      // appCheckNames "media-store" mediaStoreChecksX86
+      # iroh-pipe's, built with the x86 hosts' nixpkgs. Both x86 hosts deploy it, so it rides
+      # this leg for scheduling, like monitoring-iroh-ssh above.
+      // irohPipeChecks pkgs);
 
       # NOT CI COVERAGE. Everything from here down that runs on commonDesktopModule exists
       # only to back a <name>-driver / -driver-interactive package below: they are the
@@ -1466,7 +1512,7 @@
         inherit nixpkgs pkgs commonDesktopModule stateVersion;
       };
       irohSshTest = import ./tests/iroh-ssh.nix {
-        inherit nixpkgs pkgs stateVersion dohStamps;
+        inherit nixpkgs pkgs stateVersion dohStamps irohPipeFor;
         machineModule = commonDesktopModule;
       };
       monitoringAutoUpgradeTest = import ./tests/monitoring/auto-upgrade.nix {
@@ -1488,7 +1534,7 @@
         inherit nixpkgs pkgs stateVersion;
       };
       monitoringIrohSshTest = import ./tests/monitoring/iroh-ssh.nix {
-        inherit nixpkgs pkgs stateVersion;
+        inherit nixpkgs pkgs stateVersion irohPipeModule;
       };
       nixSettingsTest = import ./tests/nix-settings.nix {
         inherit nixpkgs pkgs stateVersion;
@@ -1680,7 +1726,7 @@
         machineModule = anyaFeherLaptopSystemModule;
       };
       anyaFeherLaptopIrohSshTest = import ./tests/iroh-ssh.nix {
-        inherit nixpkgs pkgs stateVersion dohStamps;
+        inherit nixpkgs pkgs stateVersion dohStamps irohPipeFor;
         machineModule = anyaFeherLaptopSystemModule;
       };
       anyaFeherLaptopSystemTest = import ./tests/system.nix {
@@ -1939,7 +1985,7 @@
 
       packages.${system} = {
         default = qemuVm;
-        iroh-ssh = pkgs.callPackage ./packages/iroh-ssh/package.nix { };
+        iroh-pipe = irohPipeFor pkgs;
         # Exposed so the binary can be built on its own, which on the Pi is the difference
         # between one small build and evaluating a whole check inside a 4 GB evaluator -- and
         # the Pi is the host this exists for.

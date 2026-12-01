@@ -1,7 +1,7 @@
-{ nixpkgs, pkgs, machineModule, stateVersion, globalTimeout ? 2400 }:
+{ nixpkgs, pkgs, irohPipeFor, machineModule, stateVersion, globalTimeout ? 2400 }:
 
 let
-  irohSsh = pkgs.callPackage ../packages/iroh-ssh/package.nix { };
+  irohPipe = irohPipeFor pkgs;
   recorder = import ./thingspeak/recorder.nix { inherit pkgs; };
 
   # Not the eight production entries, which would mean emulating an inverter and a BMS over two
@@ -78,7 +78,7 @@ nixpkgs.lib.nixos.runTest {
       # Straight at the receiver, bypassing this module's own iroh hop: reaching it needs a
       # relay and endpoint-id discovery, which is an entire impersonated n0 that
       # tests/monitoring-platform-tunnel.nix builds for the same binary. What that suite proves
-      # about iroh-uds-connect holds here; what is left for this one is the reporter, so the
+      # about iroh-pipe-connect-unix holds here; what is left for this one is the reporter, so the
       # socket it reads is the one the receiver already serves.
       platform.socketPath = config.services.monitoring-platform.socketPath;
       platform.socketGroup = config.services.monitoring-platform.group;
@@ -353,7 +353,7 @@ nixpkgs.lib.nixos.runTest {
 
     with subtest("the tunnel is a second endpoint, not a share of the collector's"):
         unit = machine.succeed("systemctl cat thingspeak-tunnel.service")
-        assert f"iroh-uds-connect {TUNNEL_SOCKET}" in unit, unit
+        assert f"iroh-pipe-connect-unix {TUNNEL_SOCKET}" in unit, unit
         assert f"LoadCredentialEncrypted=iroh-ticket:{TUNNEL_CRED}/iroh-ticket" in unit, unit
         # A real user, not DynamicUser, for the two reasons the module states: a dynamic group
         # does not exist at evaluation time, and a dynamic user's RuntimeDirectory can land
@@ -374,8 +374,8 @@ nixpkgs.lib.nixos.runTest {
         machine.fail(f"test -e {TUNNEL_SOCKET}")
 
         machine.succeed(f"install -d -m 0700 {TUNNEL_CRED}")
-        machine.succeed("${irohSsh}/bin/iroh-ssh-generate-secret > /root/k 2>/dev/null")
-        ticket = machine.succeed("${irohSsh}/bin/iroh-ssh-ticket /root/k").strip()
+        machine.succeed("${irohPipe}/bin/iroh-pipe-generate-secret > /root/k 2>/dev/null")
+        ticket = machine.succeed("${irohPipe}/bin/iroh-pipe-ticket /root/k").strip()
         machine.succeed("rm -f /root/k")
         assert ticket.startswith("endpoint"), f"unexpected ticket: {ticket}"
         machine.succeed(

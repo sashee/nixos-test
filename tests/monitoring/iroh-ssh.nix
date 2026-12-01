@@ -1,4 +1,4 @@
-{ nixpkgs, pkgs, stateVersion }:
+{ nixpkgs, pkgs, stateVersion, irohPipeModule }:
 
 # Verifies the iroh-ssh monitoring check: FAIL while the tunnel unit is not
 # active, OK when it is active with firewall port 22 closed, FAIL when the
@@ -15,7 +15,7 @@ nixpkgs.lib.nixos.runTest {
   globalTimeout = 600;
 
   nodes.machine = { lib, ... }: {
-    imports = [ ../../modules/monitoring.nix ../../modules/restic.nix ../../modules/iroh-ssh.nix ];
+    imports = [ ../../modules/monitoring.nix ../../modules/restic.nix ../../modules/iroh-ssh.nix irohPipeModule ];
 
     # The check's port-22 half inspects the nftables firewall's chain.
     networking.nftables.enable = true;

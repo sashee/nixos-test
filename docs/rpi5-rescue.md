@@ -103,7 +103,7 @@ committed host config stays closed.
 
        # iroh tunnel identity -- SAVE the connect command this prints
        sudo install -d -m 0700 /etc/credentials/iroh-ssh
-       iroh-ssh-generate-secret | sudo systemd-creds encrypt --name=iroh-secret - /etc/credentials/iroh-ssh/iroh-secret
+       iroh-pipe-generate-secret | sudo systemd-creds encrypt --name=iroh-secret - /etc/credentials/iroh-ssh/iroh-secret
 
        # monitoring report URL
        sudo install -d -m 0700 /etc/credentials/monitoring
@@ -132,7 +132,7 @@ new credential is a revert away instead of a lockout:
    one untouched. SAVE the connect command this prints:
 
        sudo install -d -m 0700 /etc/credentials/iroh-ssh-2
-       iroh-ssh-generate-secret | sudo systemd-creds encrypt --name=iroh-secret - /etc/credentials/iroh-ssh-2/iroh-secret
+       iroh-pipe-generate-secret | sudo systemd-creds encrypt --name=iroh-secret - /etc/credentials/iroh-ssh-2/iroh-secret
 
 2. Point the host at it in the common repo (`common.irohSsh.credentialDirectory
    = "/etc/credentials/iroh-ssh-2"`) and merge to main. The nightly auto-upgrade
@@ -163,9 +163,9 @@ the failsafe's port-22 opening, and you want to know which identity the Pi is
 supposed to be. Re-derive it straight from the credential instead:
 
     sudo systemd-creds decrypt --name=iroh-secret \
-      /etc/credentials/iroh-ssh/iroh-secret - | iroh-ssh-ticket /dev/stdin
+      /etc/credentials/iroh-ssh/iroh-secret - | iroh-pipe-ticket /dev/stdin
 
 The result is the same ticket -- it is a pure function of the key -- and the
-plaintext stays in the pipe. Note `iroh-ssh-ticket` reads *plaintext* hex, so
+plaintext stays in the pipe. Note `iroh-pipe-ticket` reads *plaintext* hex, so
 pointing it straight at the encrypted blob fails; the `systemd-creds decrypt` is
 not optional.

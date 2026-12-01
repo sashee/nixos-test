@@ -1,4 +1,4 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, irohPipe, ... }:
 
 # Push the newest solar/battery readings to a ThingSpeak channel, once a minute.
 #
@@ -21,8 +21,6 @@
 
 let
   cfg = config.common.thingspeak;
-
-  pkg = pkgs.callPackage ../packages/iroh-ssh/package.nix { };
 
   ticketPath = "${cfg.tunnel.credentialDirectory}/iroh-ticket";
   platformKeyPath = "${cfg.platform.credentialDirectory}/${cfg.platform.apiKeyCredential}";
@@ -418,7 +416,7 @@ in
         default = null;
         description = ''
           Directory containing the systemd-creds-encrypted `iroh-ticket`: the address to dial,
-          as printed by `iroh-ssh-ticket`. Required when the tunnel is enabled.
+          as printed by `iroh-pipe-ticket`. Required when the tunnel is enabled.
 
           Not a secret -- anyone holding it can open the pipe, and the API key behind the socket
           is what authenticates. It is encrypted anyway because that is what makes moving the
@@ -624,7 +622,7 @@ in
       };
     };
 
-    environment.systemPackages = lib.mkIf cfg.tunnel.enable [ pkg ];
+    environment.systemPackages = lib.mkIf cfg.tunnel.enable [ irohPipe ];
 
     # A real user and group, not DynamicUser, for the two reasons modules/monitoring-platform-tunnel.nix
     # gives: a dynamic group does not exist at evaluation time, so nothing can assert against it
@@ -647,13 +645,13 @@ in
       after = [ "network-online.target" "mp-tunnel-server.service" ];
       # Skip (instead of crash-loop) until the operator provisions the blob.
       unitConfig.ConditionPathExists = [ ticketPath ];
-      # The restart policy is the reconnect loop: iroh-uds-connect keeps one connection, binds the
+      # The restart policy is the reconnect loop: iroh-pipe-connect-unix keeps one connection, binds the
       # socket only once it is up and exits when it closes. Type=notify, Restart and the backoff
       # are lifted from modules/monitoring-platform-tunnel.nix (clientRestart), which explains
       # each; same binary, same reasons.
       serviceConfig = tunnelHardening // {
         Type = "notify";
-        ExecStart = "${lib.getExe' pkg "iroh-uds-connect"} ${cfg.tunnel.socketPath}";
+        ExecStart = "${lib.getExe' irohPipe "iroh-pipe-connect-unix"} ${cfg.tunnel.socketPath}";
         LoadCredentialEncrypted = [ "iroh-ticket:${ticketPath}" ];
         User = tunnelUser;
         Group = tunnelUser;

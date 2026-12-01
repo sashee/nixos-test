@@ -607,8 +607,10 @@ is now vestigial and can be dropped. `hosts/anya-feher-laptop` composes its own
 module list and is deliberately untouched by it.
 
 `modules/iroh-ssh.nix` keeps the laptop SSH-reachable by node identity
-instead of IP: a hardened long-running service runs `iroh-ssh-listen` (a small
-tool in `packages/iroh-ssh`, built on [iroh](https://iroh.computer))
+instead of IP: a hardened long-running service runs `iroh-pipe-listen-tcp` (from
+[iroh-pipe](https://github.com/sashee/iroh-pipe), a small tool built on
+[iroh](https://iroh.computer) and consumed as a flake input, built with each host's own
+nixpkgs)
 forwarding incoming iroh streams to the local sshd at `127.0.0.1:22`. iroh
 dials outbound through relays and hole-punches, so it works behind NAT and the
 default-deny firewall without any inbound rules; port 22 stays closed to the
@@ -632,7 +634,7 @@ LAN: the first probe runs at boot, so a freshly installed host with no iroh
 credential yet (a traffic-free check for the ticket file) has port 22 open
 minutes after boot until the secret lands and a rebuild starts the tunnel. The
 probe inspects nothing about the listener at all — not even its output: the
-ticket it dials is derived from the secret by `iroh-ssh-ticket`, which the
+ticket it dials is derived from the secret by `iroh-pipe-ticket`, which the
 listener runs as an `ExecStartPre` before it binds, publishing to
 `/run/iroh-ssh/ticket` (root-only — the failsafe is the only reader). So the
 listener stays a faithful dumbpipe derivative and could be swapped for stock
@@ -646,7 +648,7 @@ the path of clients built on the same iroh, though: the probe discovers over DNS
 and HTTPS at once, while a client on iroh 1.0.2 or older (an older `dumbpipe`,
 say) only does DNS. Such a client can fail on a cached NXDOMAIN for the
 endpoint's `_iroh` name while the failsafe reads ready and keeps port 22 closed;
-`iroh-ssh-connect` from this repo resolves exactly as the probe does. The flip
+`iroh-pipe-connect` from this repo resolves exactly as the probe does. The flip
 side is that the failsafe is fate-shared with that discovery: while
 `dns.iroh.link` answers neither the DNS lookup nor the HTTPS fetch of the
 published record (iroh runs both), the tunnel reads as down. The window is 15
@@ -656,10 +658,11 @@ doc. Tune or disable with
 `common.irohSsh.failsafe.{enable,delaySeconds,probeIntervalSeconds,recheckIntervalSeconds}`;
 the monitoring check reports when the failsafe is engaged.
 
-`iroh-ssh` is wire-compatible with [dumbpipe](https://www.dumbpipe.dev) (same
-ALPN and handshake), reduced to the ssh-tunnel use case and split into one
-binary per command (`iroh-ssh-listen`, `iroh-ssh-connect`,
-`iroh-ssh-generate-secret`, `iroh-ssh-ticket`) so it needs no CLI-parser
+`iroh-pipe` is wire-compatible with [dumbpipe](https://www.dumbpipe.dev) (same
+ALPN and handshake), reduced to the tunnel use case and split into one
+binary per command (`iroh-pipe-listen-tcp`, `iroh-pipe-connect`,
+`iroh-pipe-generate-secret`, `iroh-pipe-ticket`, and the unix-socket pair
+`iroh-pipe-listen-unix`/`iroh-pipe-connect-unix`) so it needs no CLI-parser
 dependency. Two changes
 from dumbpipe: the listener reads the key from the decrypted systemd credential
 (`$CREDENTIALS_DIRECTORY/iroh-secret`) instead of the environment, and relay TLS
@@ -682,12 +685,12 @@ host:
 
 ```bash
 sudo install -d -m 0700 /etc/credentials/iroh-ssh
-iroh-ssh-generate-secret \
+iroh-pipe-generate-secret \
   | sudo systemd-creds encrypt --name=iroh-secret - /etc/credentials/iroh-ssh/iroh-secret
 sudo chmod 0600 /etc/credentials/iroh-ssh/iroh-secret
 ```
 
-`iroh-ssh-generate-secret` uses iroh's own key generator (so the key is the
+`iroh-pipe-generate-secret` uses iroh's own key generator (so the key is the
 right size for whatever iroh version is built in) and prints the node's endpoint
 id to stderr while the secret goes to stdout for the pipe. Set
 `common.irohSsh.credentialDirectory = "/etc/credentials/iroh-ssh";`. The
@@ -703,14 +706,14 @@ sudo cat /run/iroh-ssh/ticket
 ```
 
 This is the canonical form: the endpoint id and nothing else, byte-identical to
-the connect command `iroh-ssh-generate-secret` printed when the key was created.
+the connect command `iroh-pipe-generate-secret` printed when the key was created.
 Prefer it over the tickets the listener logs, which also embed the relay urls it
 happens to be using at that moment — pinning a client to a relay that may later
 go away. The id-only ticket is resolved through endpoint-id discovery instead, so
 it keeps working wherever the node moves. `sudo`, not `cat`: the file is public
 data but only the failsafe needs it, so it is kept root-only. It is also only
 there once the listener has started this boot; when it is not,
-`iroh-ssh-ticket` re-derives the same string from the credential
+`iroh-pipe-ticket` re-derives the same string from the credential
 (`docs/rpi5-rescue.md`, "Recovering a lost ticket").
 
 To rotate the key, stage a new credential under a *new* directory and point
@@ -721,13 +724,13 @@ is still on disk and a ticket you still hold. `docs/rpi5-rescue.md` has the full
 flow.
 
 Connect from any machine, no IP address needed (`nix run
-github:sashee/nixos-test#iroh-ssh` works in place of an installed
-`iroh-ssh-connect`; stock `dumbpipe connect` also accepts the same ticket, but
+github:sashee/nixos-test#iroh-pipe` works in place of an installed
+`iroh-pipe-connect`; stock `dumbpipe connect` also accepts the same ticket, but
 one built on iroh 1.0.2 or older resolves it over DNS only — see the failsafe
 caveat above):
 
 ```bash
-ssh -o ProxyCommand='iroh-ssh-connect <ticket>' user@laptop
+ssh -o ProxyCommand='iroh-pipe-connect <ticket>' user@laptop
 ```
 
 `modules/connectivity-watchdog.nix` reboots the host after a sustained DNS

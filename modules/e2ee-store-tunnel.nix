@@ -8,14 +8,12 @@
 #   title:       what the app is, for the option descriptions, e.g. "the password manager"
 #   description: the unit's Description=
 { app, option, title, description }:
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, irohPipe, ... }:
 
 let
   cfg = config.common.${option};
 
   backend = config.services.${app};
-
-  pkg = pkgs.callPackage ../packages/iroh-ssh/package.nix { };
 
   secretPath = "${cfg.credentialDirectory}/iroh-secret";
 
@@ -63,7 +61,7 @@ in
         Expose the backend socket of ${title} (${app}) over an iroh endpoint: the
         "iroh path" of backend/SPEC.md §3.1 in sashee/e2ee-store (the backend ${app}
         runs on), and the only way its browsers reach it. The far end is a local shim
-        on the device the browser runs on -- socat in front of `iroh-uds-connect` on a
+        on the device the browser runs on -- socat in front of `iroh-pipe-connect-unix` on a
         laptop, iroh-webview-app on Android -- so the backend sees plain HTTP on
         `localhost` or `*.localhost`, which is a secure context and so lets WebAuthn
         and WebCrypto work.
@@ -134,9 +132,9 @@ in
     }
 
     (lib.mkIf cfg.enable {
-      # `iroh-ssh-generate-secret` and `iroh-ssh-ticket` are how the blob and the
+      # `iroh-pipe-generate-secret` and `iroh-pipe-ticket` are how the blob and the
       # ticket every device saves get made.
-      environment.systemPackages = [ pkg ];
+      environment.systemPackages = [ irohPipe ];
 
       systemd.services."${app}-tunnel" = {
         inherit description;
@@ -148,7 +146,7 @@ in
         # Skip (instead of crash-loop) until the operator provisions the blob.
         unitConfig.ConditionPathExists = [ secretPath ];
         serviceConfig = hardening // {
-          ExecStart = "${lib.getExe' pkg "iroh-uds-listen"} ${backend.socketPath}";
+          ExecStart = "${lib.getExe' irohPipe "iroh-pipe-listen-unix"} ${backend.socketPath}";
           LoadCredentialEncrypted = [ "iroh-secret:${secretPath}" ];
           # No state of its own, so nothing here needs a fixed uid. The group it joins
           # is the backend's, whose socket directory mode is the actual access control.

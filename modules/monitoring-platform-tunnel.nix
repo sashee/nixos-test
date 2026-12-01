@@ -1,9 +1,7 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, irohPipe, ... }:
 
 let
   cfg = config.common.mpTunnel;
-
-  pkg = pkgs.callPackage ../packages/iroh-ssh/package.nix { };
 
   secretPath = "${cfg.server.credentialDirectory}/iroh-secret";
   ticketPath = "${cfg.client.credentialDirectory}/iroh-ticket";
@@ -48,7 +46,7 @@ let
     UMask = "0077";
   };
 
-  # How the client half lives and dies. iroh-uds-connect dials once, binds its
+  # How the client half lives and dies. iroh-pipe-connect-unix dials once, binds its
   # socket only once connected, and exits the moment the connection closes, so
   # this restart policy *is* its reconnect loop -- and each attempt gets a fresh
   # iroh endpoint, which is the point (see the binary's module comment).
@@ -147,7 +145,7 @@ in
         default = null;
         description = ''
           Directory containing the systemd-creds-encrypted `iroh-ticket`: the
-          address to dial, as printed by `iroh-ssh-ticket`. Required when enabled.
+          address to dial, as printed by `iroh-pipe-ticket`. Required when enabled.
 
           Encrypted despite being public, because that is what makes moving the
           far side a credential swap: re-encrypt this blob with the new host's
@@ -209,10 +207,10 @@ in
     }
 
     (lib.mkIf (cfg.server.enable || cfg.client.enable) {
-      # `iroh-ssh-generate-secret` and `iroh-ssh-ticket` are how both blobs get
+      # `iroh-pipe-generate-secret` and `iroh-pipe-ticket` are how both blobs get
       # made; an operator provisioning this host needs them on PATH whether or
       # not the ssh tunnel is also enabled.
-      environment.systemPackages = [ pkg ];
+      environment.systemPackages = [ irohPipe ];
     })
 
     (lib.mkIf cfg.server.enable {
@@ -228,7 +226,7 @@ in
         # Skip (instead of crash-loop) until the operator provisions the blob.
         unitConfig.ConditionPathExists = [ secretPath ];
         serviceConfig = hardening // {
-          ExecStart = "${lib.getExe' pkg "iroh-uds-listen"} ${cfg.server.forwardTo}";
+          ExecStart = "${lib.getExe' irohPipe "iroh-pipe-listen-unix"} ${cfg.server.forwardTo}";
           LoadCredentialEncrypted = [ "iroh-secret:${secretPath}" ];
           # No state of its own, so nothing here needs a fixed uid. The group it
           # joins to reach the receiver is a real one, which is what matters.
@@ -265,7 +263,7 @@ in
           ++ lib.optional cfg.server.enable "mp-tunnel-server.service";
         unitConfig.ConditionPathExists = [ ticketPath ];
         serviceConfig = hardening // clientRestart // {
-          ExecStart = "${lib.getExe' pkg "iroh-uds-connect"} ${cfg.client.socketPath}";
+          ExecStart = "${lib.getExe' irohPipe "iroh-pipe-connect-unix"} ${cfg.client.socketPath}";
           LoadCredentialEncrypted = [ "iroh-ticket:${ticketPath}" ];
           User = "mp-tunnel";
           Group = "mp-tunnel";

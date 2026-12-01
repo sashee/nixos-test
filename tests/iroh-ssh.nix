@@ -1,7 +1,7 @@
-{ nixpkgs, pkgs, machineModule, stateVersion, dohStamps }:
+{ nixpkgs, pkgs, irohPipeFor, machineModule, stateVersion, dohStamps }:
 
 let
-  irohSsh = pkgs.callPackage ../packages/iroh-ssh/package.nix { };
+  irohPipe = irohPipeFor pkgs;
 
   # iroh's default (n0) relays all live under this domain with a single region
   # label in front (use1-1, euc1-1, ...). Match the whole domain by suffix /
@@ -251,14 +251,16 @@ nixpkgs.lib.nixos.runTest {
 
   # The connecting machine: the same stock config (so it resolves and dials
   # the relay through the same real path), plus the iroh-ssh client.
-  nodes.client = { lib, ... }: {
+  nodes.client = { lib, pkgs, ... }: {
     imports = [ machineModule trustTestCa ];
 
     networking.hostName = "iroh-client";
     common.autoUpgrade.enable = lib.mkForce false;
     common.monitoring.enable = lib.mkForce false;
     common.irohSsh.enable = lib.mkForce false;
-    environment.systemPackages = [ irohSsh ];
+    # dumbpipe from the node's own nixpkgs: the stable channel's, which is what dotfiles'
+    # ssh-rpi dials the Pi with.
+    environment.systemPackages = [ irohPipe pkgs.dumbpipe ];
 
     system.stateVersion = stateVersion;
   };
@@ -367,7 +369,7 @@ nixpkgs.lib.nixos.runTest {
     # must be byte-identical to the one the provisioned host publishes — both
     # derive it from the key with id_ticket. Nothing else pins that promise.
     server.succeed("install -d -m 0700 /etc/credentials/iroh-ssh")
-    server.succeed("${irohSsh}/bin/iroh-ssh-generate-secret > /root/k 2>/root/k.ticket")
+    server.succeed("${irohPipe}/bin/iroh-pipe-generate-secret > /root/k 2>/root/k.ticket")
     secret = server.succeed("cat /root/k").strip()
     generated = server.succeed(
         "grep -oE 'endpoint[a-z0-9]+' /root/k.ticket | tail -n1"
@@ -515,7 +517,7 @@ nixpkgs.lib.nixos.runTest {
     # End-to-end: ssh through the tunnel with the short ticket, stock client.
     hostname = client.wait_until_succeeds(
         "ssh -o StrictHostKeyChecking=no"
-        f" -o ProxyCommand='iroh-ssh-connect {ticket}' root@tunnel hostname",
+        f" -o ProxyCommand='iroh-pipe-connect {ticket}' root@tunnel hostname",
         timeout=180,
     ).strip()
     assert hostname == "iroh-server", f"unexpected hostname: {hostname}"
@@ -525,7 +527,7 @@ nixpkgs.lib.nixos.runTest {
     # DNS path here; the HTTPS path has its own phase further down.
     hostname = client.wait_until_succeeds(
         "ssh -o StrictHostKeyChecking=no"
-        f" -o ProxyCommand='iroh-ssh-connect {published}' root@tunnel hostname",
+        f" -o ProxyCommand='iroh-pipe-connect {published}' root@tunnel hostname",
         timeout=180,
     ).strip()
     assert hostname == "iroh-server", f"unexpected hostname: {hostname}"
@@ -541,7 +543,7 @@ nixpkgs.lib.nixos.runTest {
     )
     session = client.succeed(
         "ssh -o StrictHostKeyChecking=no"
-        f" -o ProxyCommand='iroh-ssh-connect {published}' root@tunnel hostname 2>&1"
+        f" -o ProxyCommand='iroh-pipe-connect {published}' root@tunnel hostname 2>&1"
     )
     assert "connection lost" not in session, f"a working session reported:\n{session}"
     # An absence: the error, when it happened, was logged as the session ended.
@@ -553,6 +555,53 @@ nixpkgs.lib.nixos.runTest {
     assert "error handling connection" not in listener_log, \
         f"the listener logged a working session as an error:\n{listener_log}"
 
+    # Stock dumbpipe gets in too. It is how the operator actually reaches the Pi (dotfiles'
+    # ssh-rpi, from the stable channel), and it is on an iroh of its own -- 0.95 against our
+    # 1.5 at the time of writing -- with update-flake moving the two independently. Nothing
+    # else here would notice the day they stop talking to each other.
+    #
+    # What this can and cannot cover. dumbpipe verifies relay TLS against roots compiled into
+    # it, so it cannot use the impersonated relay or pkarr relay, and with them it loses
+    # discovery: the published record carries the relay url only. So it dials the ticket the
+    # listener logs with its addresses in it, straight over the test network, with the
+    # listener's UDP sockets opened for the length of this block -- the default-deny firewall
+    # would otherwise drop the unsolicited datagrams a relay-less dial starts with. That
+    # exercises the wire format (ALPN, handshake, the QUIC both irohs speak) against the
+    # listener as deployed, not dumbpipe's discovery.
+    #
+    # After the clean-session block above, not before: dumbpipe does not close its connection
+    # on the way out, and the listener's idle-timeout report would land in that block's window.
+    inv = server.succeed("systemctl show -p InvocationID --value iroh-ssh.service").strip()
+    # The first ticket the listener prints is the full one, the last the relay-only short one.
+    full = server.succeed(
+        f"journalctl _SYSTEMD_INVOCATION_ID={inv} -o cat | grep -oE 'endpoint[a-z0-9]+' | head -n1"
+    ).strip()
+    assert len(full) > len(ticket), f"the listener's full ticket carries no addresses: {full}"
+    listener_pid = server.succeed("systemctl show -p MainPID --value iroh-ssh.service").strip()
+    udp_ports = sorted(set(server.succeed(
+        f"${pkgs.iproute2}/bin/ss -H -uanp | grep -F 'pid={listener_pid},'"
+        " | awk '{print $4}' | sed -E 's/.*:([0-9]+)$/\\1/'"
+    ).split()))
+    assert udp_ports, "the listener holds no UDP socket"
+    server.succeed(
+        f"${pkgs.nftables}/bin/nft insert rule inet nixos-fw input-allow"
+        f" udp dport {{ {', '.join(udp_ports)} }} accept comment '\"dumbpipe-interop\"'"
+    )
+    # No --version; the store path names the release under test.
+    print(client.succeed("readlink -f \"$(command -v dumbpipe)\""))
+    hostname = client.wait_until_succeeds(
+        "ssh -o StrictHostKeyChecking=no"
+        f" -o ProxyCommand='dumbpipe connect {full}' root@tunnel hostname",
+        timeout=180,
+    ).strip()
+    assert hostname == "iroh-server", f"unexpected hostname via dumbpipe: {hostname}"
+    server.succeed(
+        "${pkgs.nftables}/bin/nft -a list chain inet nixos-fw input-allow"
+        " | sed -En 's/.*comment \"dumbpipe-interop\".*# handle ([0-9]+)$/\\1/p'"
+        " | xargs -r -n1 ${pkgs.nftables}/bin/nft delete rule inet nixos-fw input-allow handle"
+    )
+    server.fail(f"{nft_chain} | grep -F dumbpipe-interop")
+
     # Half a rotation is inert. The documented flow (docs/rpi5-rescue.md) stages a
     # new credential under a new directory and only then changes
     # credentialDirectory in the repo, so a host routinely holds a blob it is not
@@ -562,7 +611,7 @@ nixpkgs.lib.nixos.runTest {
     # open indefinitely against a perfectly healthy tunnel.
     before_staging = engagements()
     server.succeed("install -d -m 0700 /etc/credentials/iroh-ssh-2")
-    server.succeed("${irohSsh}/bin/iroh-ssh-generate-secret > /root/k2 2>/dev/null")
+    server.succeed("${irohPipe}/bin/iroh-pipe-generate-secret > /root/k2 2>/dev/null")
     server.succeed(
         "${pkgs.systemd}/bin/systemd-creds encrypt --name=iroh-secret"
         " /root/k2 /etc/credentials/iroh-ssh-2/iroh-secret"
@@ -678,7 +727,7 @@ nixpkgs.lib.nixos.runTest {
     current = server.succeed("grep . /run/iroh-ssh/ticket").strip()
     hostname = client.wait_until_succeeds(
         "ssh -o StrictHostKeyChecking=no"
-        f" -o ProxyCommand='iroh-ssh-connect {current}' root@tunnel hostname",
+        f" -o ProxyCommand='iroh-pipe-connect {current}' root@tunnel hostname",
         timeout=180,
     ).strip()
     assert hostname == "iroh-server", f"unexpected hostname: {hostname}"

@@ -247,11 +247,11 @@ in
   # *skipped* by ConditionPathExists rather than failed, and the collector then spools to the SD
   # with nothing obviously broken. The ticket is a pure function of the secret, so the second
   # command can be re-run any time to recover it:
-  #   iroh-ssh-generate-secret \
+  #   iroh-pipe-generate-secret \
   #   | systemd-creds encrypt --name=iroh-secret - /etc/credentials/mp-tunnel/server/iroh-secret
   #
   #   systemd-creds decrypt --name=iroh-secret /etc/credentials/mp-tunnel/server/iroh-secret - \
-  #   | iroh-ssh-ticket /dev/stdin \
+  #   | iroh-pipe-ticket /dev/stdin \
   #   | systemd-creds encrypt --name=iroh-ticket - /etc/credentials/mp-tunnel/client/iroh-ticket
   common.mpTunnel.server = {
     enable = true;
@@ -348,7 +348,7 @@ in
   #     /etc/credentials/thingspeak/channel/thingspeak-key
   #
   # And the ticket, copied from the collector's rather than re-derived from the server secret --
-  # both name the same endpoint, and this needs neither the secret nor iroh-ssh-ticket. `--name`
+  # both name the same endpoint, and this needs neither the secret nor iroh-pipe-ticket. `--name`
   # must be `iroh-ticket` on both ends: it is authenticated into the blob and decryption compares
   # it. Note what sharing an endpoint does and does not buy: the two consumers are independent in
   # their credential, so either can be re-pointed at a moved receiver on its own, but until one
@@ -463,17 +463,17 @@ in
   # Provision out-of-band, ON THIS HOST -- a missing blob leaves the unit *skipped* by
   # ConditionPathExists rather than failed (common.systemMetrics watches it for that reason):
   #   install -d -m 0700 /etc/credentials/pw-mgr-tunnel
-  #   iroh-ssh-generate-secret \
+  #   iroh-pipe-generate-secret \
   #   | systemd-creds encrypt --name=iroh-secret - /etc/credentials/pw-mgr-tunnel/iroh-secret
   #
   # The ticket every device saves is a pure function of the secret, so this re-prints it any
   # time. Paste it into iroh-webview-app on Android; on a laptop run
-  # `iroh-uds-connect <sock> <ticket>` under a restart policy -- it holds one connection and exits
-  # when that closes, e.g. `systemd-run --user -p Restart=always -p RestartSec=5 iroh-uds-connect
+  # `iroh-pipe-connect-unix <sock> <ticket>` under a restart policy -- it holds one connection and exits
+  # when that closes, e.g. `systemd-run --user -p Restart=always -p RestartSec=5 iroh-pipe-connect-unix
   # ...` -- with `socat TCP-LISTEN:8080,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:<sock>` in
   # front of it, and point the browser at http://localhost:8080:
   #   systemd-creds decrypt --name=iroh-secret /etc/credentials/pw-mgr-tunnel/iroh-secret - \
-  #   | iroh-ssh-ticket /dev/stdin
+  #   | iroh-pipe-ticket /dev/stdin
   #
   # Users come from the module's admin wrapper, run as root; it switches to the service user
   # itself, for the WAL-ownership reason given on the receiver's create-api-key above. Each
@@ -549,12 +549,12 @@ in
   #
   # Provision out-of-band, ON THIS HOST -- a missing blob leaves the unit *skipped*:
   #   install -d -m 0700 /etc/credentials/media-store-tunnel
-  #   iroh-ssh-generate-secret \
+  #   iroh-pipe-generate-secret \
   #   | systemd-creds encrypt --name=iroh-secret - /etc/credentials/media-store-tunnel/iroh-secret
   #
-  # The ticket, for iroh-webview-app or a laptop's `iroh-uds-connect` (as pw-mgr's above):
+  # The ticket, for iroh-webview-app or a laptop's `iroh-pipe-connect-unix` (as pw-mgr's above):
   #   systemd-creds decrypt --name=iroh-secret /etc/credentials/media-store-tunnel/iroh-secret - \
-  #   | iroh-ssh-ticket /dev/stdin
+  #   | iroh-pipe-ticket /dev/stdin
   #
   # Users, as pw-mgr's: `media-store user create <name>`, `media-store setup-token create <name>`.
   common.mediaStoreTunnel = {
@@ -591,7 +591,7 @@ in
   common.connectivityWatchdog.intervalSeconds = 600;
   # SSH over iroh (see modules/iroh-ssh.nix): sshd is reached through the tunnel's
   # outbound connection, so no inbound port is needed. Secret provisioned out-of-band:
-  #   iroh-ssh-generate-secret | systemd-creds encrypt --name=iroh-secret - /etc/credentials/iroh-ssh/iroh-secret
+  #   iroh-pipe-generate-secret | systemd-creds encrypt --name=iroh-secret - /etc/credentials/iroh-ssh/iroh-secret
   common.irohSsh.credentialDirectory = "/etc/credentials/iroh-ssh";
   services.openssh.enable = true;
   # nix-utils runs git/ssh in a bubblewrap userns where root-owned store files
