@@ -17,7 +17,7 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 # client in the ecosystem does. It also exports NTS's keying material from the handshake.
 # `ring` rather than the default aws-lc-rs: aws-lc-rs wants cmake/nasm at build time and
 # package.nix carries no nativeBuildInputs, while ring builds with the C compiler already in
-# stdenv (packages/iroh-ssh depends on iroh's ring backend and builds the same way).
+# stdenv (iroh-pipe depends on iroh's ring backend and builds the same way).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # The OS trust store. NOT webpki-roots: VM tests trust their CA through
 # security.pki.certificateFiles, which writes /etc/ssl/certs/ca-certificates.crt, and a client

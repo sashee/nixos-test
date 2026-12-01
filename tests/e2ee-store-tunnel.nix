@@ -1,9 +1,9 @@
 # The iroh path in front of an e2ee-store app (modules/e2ee-store-tunnel.nix), end to end on the
 # real rpi5 config: `app` is the app (services.<app>, <app>-tunnel.service).
-{ nixpkgs, pkgs, machineModule, stateVersion, dohStamps, app }:
+{ nixpkgs, pkgs, irohPipeFor, machineModule, stateVersion, dohStamps, app }:
 
 let
-  irohSsh = pkgs.callPackage ../packages/iroh-ssh/package.nix { };
+  irohPipe = irohPipeFor pkgs;
 
   # The impersonated-n0 harness of tests/monitoring-platform-tunnel.nix, unchanged: the
   # relay hostnames and the endpoint-id discovery domain resolve to nodes in this test,
@@ -121,7 +121,7 @@ nixpkgs.lib.nixos.runTest {
     TUNNEL = f"{APP}-tunnel.service"
 
     # The laptop's half of the path (hosts/rpi5 documents it for the operator):
-    # iroh-uds-connect serving a local socket, socat putting a loopback port in front.
+    # iroh-pipe-connect-unix serving a local socket, socat putting a loopback port in front.
     LAPTOP_SOCKET = f"/run/laptop/{APP}.sock"
     PORT = 8080
 
@@ -182,7 +182,7 @@ nixpkgs.lib.nixos.runTest {
 
     with subtest("the tunnel forwards to the backend's socket, sandboxed"):
         unit = machine.succeed(f"systemctl cat {TUNNEL}")
-        assert f"iroh-uds-listen {BACKEND}" in unit, f"not forwarding to the backend:\n{unit}"
+        assert f"iroh-pipe-listen-unix {BACKEND}" in unit, f"not forwarding to the backend:\n{unit}"
         # The group whose 0750 socket directory is the actual access control.
         assert f"SupplementaryGroups={BACKEND_GROUP}" in unit, unit
         assert f"LoadCredentialEncrypted=iroh-secret:{CRED}/iroh-secret" in unit, unit
@@ -203,7 +203,7 @@ nixpkgs.lib.nixos.runTest {
         # key in /var/lib/systemd/credential.secret, which does not exist in the
         # store and is not set up while activation runs.
         machine.succeed(f"install -d -m 0700 {CRED}")
-        machine.succeed("${irohSsh}/bin/iroh-ssh-generate-secret > /root/k 2>/dev/null")
+        machine.succeed("${irohPipe}/bin/iroh-pipe-generate-secret > /root/k 2>/dev/null")
         machine.succeed(
             "${pkgs.systemd}/bin/systemd-creds encrypt --name=iroh-secret"
             f" /root/k {CRED}/iroh-secret"
@@ -216,17 +216,17 @@ nixpkgs.lib.nixos.runTest {
         # tells the operator to.
         ticket = machine.succeed(
             "${pkgs.systemd}/bin/systemd-creds decrypt --name=iroh-secret"
-            f" {CRED}/iroh-secret - | ${irohSsh}/bin/iroh-ssh-ticket /dev/stdin"
+            f" {CRED}/iroh-secret - | ${irohPipe}/bin/iroh-pipe-ticket /dev/stdin"
         ).strip()
         assert ticket.startswith("endpoint"), f"unexpected ticket: {ticket}"
 
     with subtest("a browser on the laptop's loopback port reaches the backend over iroh"):
-        # iroh-uds-connect holds one connection, binds its socket only once that is up and
+        # iroh-pipe-connect-unix holds one connection, binds its socket only once that is up and
         # exits when it closes, so the laptop runs it under a restart policy (hosts/rpi5).
         machine.succeed(
             "systemd-run --unit=laptop-connect -p RuntimeDirectory=laptop"
             " -p Restart=always -p RestartSec=5"
-            f" ${irohSsh}/bin/iroh-uds-connect {LAPTOP_SOCKET} {ticket}"
+            f" ${irohPipe}/bin/iroh-pipe-connect-unix {LAPTOP_SOCKET} {ticket}"
         )
         # The dial pays for relay registration and discovery before the socket exists.
         machine.wait_until_succeeds(f"test -S {LAPTOP_SOCKET}", timeout=300)

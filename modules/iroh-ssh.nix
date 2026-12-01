@@ -1,9 +1,7 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, irohPipe, ... }:
 
 let
   cfg = config.common.irohSsh;
-
-  pkg = pkgs.callPackage ../packages/iroh-ssh/package.nix { };
 
   secretPath = "${cfg.credentialDirectory}/iroh-secret";
 
@@ -22,7 +20,7 @@ let
   failsafeStateDir = "/var/lib/iroh-ssh-failsafe";
 
   # The canonical connect ticket: endpoint id only, no relay urls. Derived from
-  # the secret alone (see packages/iroh-ssh/src/bin/iroh-ssh-ticket.rs), so it is
+  # the secret alone (see iroh-pipe's src/bin/iroh-pipe-ticket.rs), so it is
   # exactly the ticket operators distribute -- which is why the failsafe probes
   # this and nothing else. Published by the listener itself (ExecStartPre below),
   # so it always names the endpoint the running listener answers on. Readable
@@ -32,7 +30,7 @@ let
 
   ticketScript = pkgs.writeShellApplication {
     name = "iroh-ssh-publish-ticket";
-    runtimeInputs = [ pkg pkgs.coreutils ];
+    runtimeInputs = [ irohPipe pkgs.coreutils ];
     text = ''
       # Written atomically: the failsafe reads this on a timer and must never
       # observe a half-written ticket. The trap matters because the derivation
@@ -43,14 +41,14 @@ let
       # Mode is left at mktemp's 0600 -- see ticketPath above.
       tmp="$(mktemp '${ticketPath}.XXXXXX')"
       trap 'rm -f "$tmp"' EXIT
-      iroh-ssh-ticket > "$tmp"
+      iroh-pipe-ticket > "$tmp"
       mv -f "$tmp" '${ticketPath}'
     '';
   };
 
   failsafeScript = pkgs.writeShellApplication {
     name = "iroh-ssh-failsafe";
-    runtimeInputs = [ pkg pkgs.nftables pkgs.coreutils pkgs.gnugrep pkgs.gnused ];
+    runtimeInputs = [ irohPipe pkgs.nftables pkgs.coreutils pkgs.gnugrep pkgs.gnused ];
     text = ''
       probe_interval=${toString cfg.failsafe.probeIntervalSeconds}
       recheck_interval=${toString cfg.failsafe.recheckIntervalSeconds}
@@ -77,7 +75,7 @@ let
         [ -n "$ticket" ] || return 1
         # sshd speaks first, so nothing needs to be sent. head's early close
         # SIGPIPEs the connect tool — guard the pipeline; timeout bounds it.
-        banner="$(timeout 15 iroh-ssh-connect "$ticket" </dev/null 2>/dev/null | head -c 4 || true)"
+        banner="$(timeout 15 iroh-pipe-connect "$ticket" </dev/null 2>/dev/null | head -c 4 || true)"
         [ "$banner" = "SSH-" ]
       }
 
@@ -261,9 +259,9 @@ in
     services.openssh.enable = lib.mkDefault true;
     services.openssh.openFirewall = lib.mkDefault false;
 
-    # For the client side (`iroh-ssh-connect` in an ssh ProxyCommand) and for
-    # generating the key (`iroh-ssh-generate-secret`).
-    environment.systemPackages = [ pkg ];
+    # For the client side (`iroh-pipe-connect` in an ssh ProxyCommand) and for
+    # generating the key (`iroh-pipe-generate-secret`).
+    environment.systemPackages = [ irohPipe ];
 
     systemd.services.iroh-ssh = {
       description = "SSH reachability over iroh";
@@ -275,9 +273,9 @@ in
       serviceConfig = {
         # The listener reads the key from $CREDENTIALS_DIRECTORY/iroh-secret,
         # which systemd populates from the encrypted blob below, and forwards to
-        # the local sshd (the binary's built-in 127.0.0.1:22 default). The
+        # the local sshd -- port 22, the one the failsafe below opens. The
         # (public) connect ticket lands in the journal; the secret never touches argv.
-        ExecStart = "${lib.getExe' pkg "iroh-ssh-listen"}";
+        ExecStart = "${lib.getExe' irohPipe "iroh-pipe-listen-tcp"} 127.0.0.1:22";
         # Publish the canonical ticket the failsafe probes. Deliberately part of
         # *this* unit rather than a service of its own: it then derives the
         # ticket from the very credential the listener is about to load, so the
@@ -291,7 +289,7 @@ in
         # on a relay: a freshly provisioned host is probeable at once and a lost
         # relay race at boot cannot change what gets probed. The derivation is
         # offline by construction (a pure function of the key, no reactor -- see
-        # iroh-ssh-ticket.rs), so nothing here needs the network.
+        # iroh-pipe-ticket.rs), so nothing here needs the network.
         ExecStartPre = lib.getExe ticketScript;
         # RuntimeDirectoryPreserve keeps the ticket readable while the listener
         # is down, which is exactly when an operator is sshed in over the

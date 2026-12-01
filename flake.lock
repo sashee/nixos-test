@@ -48,6 +48,26 @@
         "type": "github"
       }
     },
+    "iroh-pipe": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796151223,
+        "narHash": "sha256-GW1NG/YHLyI4WlAnu76yZUv4VWqgaRUpD0FXdV2UIvA=",
+        "owner": "sashee",
+        "repo": "iroh-pipe",
+        "rev": "c029ae7bce098ffce66c49d6e1225d760f732bdf",
+        "type": "github"
+      },
+      "original": {
+        "owner": "sashee",
+        "repo": "iroh-pipe",
+        "type": "github"
+      }
+    },
     "media-store": {
       "flake": false,
       "locked": {
@@ -194,6 +214,7 @@
     "root": {
       "inputs": {
         "dotfiles": "dotfiles",
+        "iroh-pipe": "iroh-pipe",
         "media-store": "media-store",
         "monitoring-platform": "monitoring-platform",
         "nixos-raspberrypi": "nixos-raspberrypi",

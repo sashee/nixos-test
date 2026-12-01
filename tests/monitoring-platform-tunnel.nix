@@ -1,7 +1,7 @@
-{ nixpkgs, pkgs, machineModule, stateVersion, dohStamps }:
+{ nixpkgs, pkgs, irohPipeFor, machineModule, stateVersion, dohStamps }:
 
 let
-  irohSsh = pkgs.callPackage ../packages/iroh-ssh/package.nix { };
+  irohPipe = irohPipeFor pkgs;
 
   # The impersonated-n0 harness, identical in intent to tests/iroh-ssh.nix: the
   # relay hostnames and the endpoint-id discovery domain both resolve to nodes in
@@ -21,7 +21,7 @@ let
     # is a fresh TLS handshake at this server, taking 5-10s apiece, so lookups pile up
     # past dnscrypt-proxy's max_clients=250. The dial runs out its ~10s discovery
     # budget and fails "No addressing information available". The client units ride
-    # that out by restarting; the one-shot iroh-ssh-connect below cannot. It failed
+    # that out by restarting; the one-shot iroh-pipe-connect below cannot. It failed
     # whenever its dial landed just after the 60s expiry, and passed just before it.
     respond = ''
       def respond(query, meta):
@@ -247,7 +247,7 @@ nixpkgs.lib.nixos.runTest {
 
     def close_reasons(after, unit):
         # Why each of the unit's processes since the cursor said its connection ended: the tail
-        # of iroh-uds-connect's exit line, "error: connection to <id> closed: <reason>". Only
+        # of iroh-pipe-connect-unix's exit line, "error: connection to <id> closed: <reason>". Only
         # those lines -- a failed redial afterwards says "timed out" for a different reason.
         return [
             line.split(" closed: ", 1)[1]
@@ -388,7 +388,7 @@ nixpkgs.lib.nixos.runTest {
         # key in /var/lib/systemd/credential.secret, which does not exist in the
         # store and is not set up while activation runs.
         machine.succeed(f"install -d -m 0700 {SERVER_CRED} {CLIENT_CRED} {TS_CRED}")
-        machine.succeed("${irohSsh}/bin/iroh-ssh-generate-secret > /root/k 2>/dev/null")
+        machine.succeed("${irohPipe}/bin/iroh-pipe-generate-secret > /root/k 2>/dev/null")
         machine.succeed(
             "${pkgs.systemd}/bin/systemd-creds encrypt --name=iroh-secret"
             f" /root/k {SERVER_CRED}/iroh-secret"
@@ -397,7 +397,7 @@ nixpkgs.lib.nixos.runTest {
         # The address half, derived from the very key the server half will load --
         # a pure function of it, so the two can never name different endpoints.
         # This pipeline is the one hosts/rpi5 documents for the operator.
-        ticket = machine.succeed("${irohSsh}/bin/iroh-ssh-ticket /root/k").strip()
+        ticket = machine.succeed("${irohPipe}/bin/iroh-pipe-ticket /root/k").strip()
         assert ticket.startswith("endpoint"), f"unexpected ticket: {ticket}"
         machine.succeed(
             f"printf '%s' '{ticket}' | ${pkgs.systemd}/bin/systemd-creds encrypt"
@@ -405,7 +405,7 @@ nixpkgs.lib.nixos.runTest {
         )
         machine.succeed("rm -f /root/k")
         # The ThingSpeak tunnel names the same endpoint, by the decrypt-and-re-encrypt pipeline
-        # hosts/rpi5 documents: no secret and no iroh-ssh-ticket needed.
+        # hosts/rpi5 documents: no secret and no iroh-pipe-ticket needed.
         machine.succeed(
             f"systemd-creds decrypt --name=iroh-ticket {CLIENT_CRED}/iroh-ticket -"
             f" | systemd-creds encrypt --name=iroh-ticket - {TS_CRED}/iroh-ticket"
@@ -541,7 +541,7 @@ nixpkgs.lib.nixos.runTest {
         assert "error" not in logged, f"a successful request logged:\n{logged}"
 
     with subtest("a dialer that opens a connection per request is still served"):
-        # Stock dumbpipe's shape, and iroh-ssh-connect's: one connection, one stream, then
+        # Stock dumbpipe's shape, and iroh-pipe-connect's: one connection, one stream, then
         # close. The listener serves every stream a connection carries, and this is the
         # one-stream case of that -- so the wire format is unchanged for anything that dials
         # the old way.
@@ -551,14 +551,14 @@ nixpkgs.lib.nixos.runTest {
         # going away before it has answered.
         reply = machine.succeed(
             "{ printf 'GET /healthz HTTP/1.0\\r\\n\\r\\n'; sleep 5; }"
-            f" | timeout 120 ${irohSsh}/bin/iroh-ssh-connect {ticket}"
+            f" | timeout 120 ${irohPipe}/bin/iroh-pipe-connect {ticket}"
         )
         status_line = reply.split("\r\n", 1)[0]
         assert status_line.split()[1] == "200", f"unexpected reply:\n{reply}"
         assert len(accepted_connections(quiet_since)) == 1, accepted_connections(quiet_since)
 
     with subtest("dialers that leave on purpose leave nothing for the listener to report"):
-        # A client stopped by systemd closes its endpoint on the way out, as iroh-ssh-connect
+        # A client stopped by systemd closes its endpoint on the way out, as iroh-pipe-connect
         # just did on finishing, so the listener sees a CONNECTION_CLOSE rather than silence.
         # Without it the listener would find out from its idle timeout and log the connection
         # as lost -- once per restart of a unit that is now meant to restart.
@@ -567,7 +567,7 @@ nixpkgs.lib.nixos.runTest {
         retry(lambda _: connected_again(CLIENT, old_pid), timeout_seconds=300)
         # An absence with a known bound: a connection dropped without a goodbye is reported
         # when the listener's idle timeout -- 30s -- fires, so wait that out with margin. The
-        # window opened before iroh-ssh-connect's connection above, so it covers that too.
+        # window opened before iroh-pipe-connect's connection above, so it covers that too.
         machine.sleep(40)
         logged = journal_since(quiet_since, SERVER)
         assert "lost" not in logged and "error" not in logged, f"the listener reported:\n{logged}"
