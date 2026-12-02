@@ -480,6 +480,10 @@ nixpkgs.lib.nixos.runTest {
         # these subtests are choosing between.
         via4 = peer_ip(node)
         via6 = peer_ip6(node)
+        # A gateway is only valid once this machine holds its own eth1 address in the same
+        # subnet ("Nexthop has invalid gateway"), and multi-user.target does not wait for it.
+        peer_ip(machine)
+        peer_ip6(machine)
         for ip in doh_ipv4:
             machine.succeed(f"${pkgs.iproute2}/bin/ip route replace {ip}/32 via {via4} dev eth1")
         for ip in doh_ipv6:

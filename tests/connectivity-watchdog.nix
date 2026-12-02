@@ -169,6 +169,10 @@ nixpkgs.lib.nixos.runTest {
         # pick them up. These are runtime routes, so they are gone after a reboot -- which
         # is what makes boot #2 start out with no DNS at all, exactly the state the
         # loop-breaker has to survive.
+        #
+        # A route via the VLAN needs this machine's own eth1 address first ("Nexthop has
+        # invalid gateway"), and multi-user.target does not wait for it.
+        vlan_ip(machine)
         for ip in doh_ipv4:
             machine.succeed(f"${pkgs.iproute2}/bin/ip route replace {ip}/32 via {dohpeer_ip} dev eth1")
         for ip in doh_ipv6:
