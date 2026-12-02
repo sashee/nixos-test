@@ -182,10 +182,15 @@ nixpkgs.lib.nixos.runTest {
     dns_peer.succeed("${pkgs.procps}/bin/sysctl -w net.ipv4.ip_forward=1")
     dns_peer.succeed("${pkgs.procps}/bin/sysctl -w net.ipv6.conf.all.forwarding=1")
     # On slow (TCG) runners eth1's static addresses can land after
-    # multi-user.target; wait for them so the /32s below never end up first in
-    # eth1's address list (peer_ipv4/peer_ipv6 must pick the on-link address).
-    dns_peer.wait_until_succeeds("${pkgs.iproute2}/bin/ip -4 addr show dev eth1 | grep -q 'inet 192.168.1.'")
-    dns_peer.wait_until_succeeds("${pkgs.iproute2}/bin/ip -6 addr show dev eth1 | grep -q 'inet6 2001:db8:1:'")
+    # multi-user.target. The peer waits so the /32s below never end up first in
+    # eth1's address list (peer_ipv4/peer_ipv6 must pick the on-link address); the
+    # clients, because a route via the peer is refused until they hold an address in
+    # its subnet ("Nexthop has invalid gateway").
+    def wait_for_vlan_addresses(node):
+        node.wait_until_succeeds("${pkgs.iproute2}/bin/ip -4 addr show dev eth1 | grep -q 'inet 192.168.1.'")
+        node.wait_until_succeeds("${pkgs.iproute2}/bin/ip -6 addr show dev eth1 | grep -q 'inet6 2001:db8:1:'")
+
+    wait_for_vlan_addresses(dns_peer)
     for address in doh_ipv4:
         dns_peer.succeed(f"${pkgs.iproute2}/bin/ip addr add {address}/32 dev eth1 || true")
     for address in doh_ipv6:
@@ -346,6 +351,7 @@ nixpkgs.lib.nixos.runTest {
     # IPv4 client: force the v4 DoH path (v6 upstreams unreachable).
     ipv4_client.start()
     ipv4_client.wait_for_unit("multi-user.target")
+    wait_for_vlan_addresses(ipv4_client)
     ipv4_client.succeed("systemctl is-active dnscrypt-proxy.service")
     ipv4_client.succeed("systemctl is-active nftables.service")
     ipv4_client.succeed("${pkgs.nftables}/bin/nft list table inet common-doh-egress")
@@ -362,6 +368,7 @@ nixpkgs.lib.nixos.runTest {
     # IPv6 client: force the v6 DoH path (v4 upstreams unreachable).
     ipv6_client.start()
     ipv6_client.wait_for_unit("multi-user.target")
+    wait_for_vlan_addresses(ipv6_client)
     ipv6_client.succeed("systemctl is-active dnscrypt-proxy.service")
     ipv6_client.succeed("systemctl is-active nftables.service")
     ipv6_client.succeed("${pkgs.nftables}/bin/nft list table inet common-doh-egress")

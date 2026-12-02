@@ -430,6 +430,9 @@ nixpkgs.lib.nixos.runTest {
         # Runtime routes, so they are gone after the reboot below -- which is what makes the
         # post-reboot phase start from the same "no DNS at all" state a real cold boot does.
         via = peer_ip(dohpeer)
+        # A route via the VLAN also needs this machine's own eth1 address ("Nexthop has invalid
+        # gateway"), and multi-user.target does not wait for it -- after the reboots below too.
+        peer_ip(machine)
         for ip in doh_ipv4:
             machine.succeed(f"${pkgs.iproute2}/bin/ip route replace {ip}/32 via {via} dev eth1")
         for ip in doh_ipv6:

@@ -171,6 +171,9 @@ nixpkgs.lib.nixos.runTest {
 
     machine.start()
     machine.wait_for_unit("multi-user.target")
+    # A route via the VLAN needs this machine's own eth1 address first ("Nexthop has invalid
+    # gateway"), and multi-user.target does not wait for it.
+    vlan_ip(machine)
     for ip in doh_ipv4:
         machine.succeed(f"${pkgs.iproute2}/bin/ip route replace {ip}/32 via {dohpeer_ip} dev eth1")
     for ip in doh_ipv6:

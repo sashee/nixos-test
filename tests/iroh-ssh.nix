@@ -310,6 +310,10 @@ nixpkgs.lib.nixos.runTest {
     for node in [server, client]:
         node.start()
         node.wait_for_unit("multi-user.target")
+        # A route via the VLAN needs eth1's own address first ("Nexthop has invalid gateway"),
+        # and multi-user.target does not wait for it: under TCG udev has been seen to bring
+        # eth1 up 2s before the target, with its address config starting 2s after.
+        vlan_ip(node)
         redirect_doh(node)
         # The pkarr relay's address, the same way. Routed from the start but
         # unreachable by name until the HTTPS-discovery phase.
