@@ -28,17 +28,16 @@
       },
       "locked": {
         "dir": "nix-utils",
-        "lastModified": 1796153339,
+        "lastModified": 1796220398,
         "narHash": "sha256-WNIFX/JLaIPYJMseSI4HZYcX/M7gN/xSqRgRcdggr1c=",
         "owner": "sashee",
         "repo": "dotfiles",
-        "rev": "d4c09aa710c96c3bb96b3732d8312f7738eee5d4",
+        "rev": "f6a7c6e3d51f28a77980d00585b36e794ba71a03",
         "type": "github"
       },
       "original": {
         "dir": "nix-utils",
         "owner": "sashee",
-        "ref": "flake",
         "repo": "dotfiles",
         "type": "github"
       }
@@ -131,16 +130,15 @@
         ]
       },
       "locked": {
-        "lastModified": 1796159831,
+        "lastModified": 1796220071,
         "narHash": "sha256-/kuySpSER9uxlinpkaM/RXUGBgk1OodVd2ZEivTcKZ8=",
         "owner": "sashee",
         "repo": "media-store",
-        "rev": "5fbeebd18673e9527cd3e287f44397d080962452",
+        "rev": "c8d76ef3957e4c58102aa7c2077e81e5bfe9c4f6",
         "type": "github"
       },
       "original": {
         "owner": "sashee",
-        "ref": "flake",
         "repo": "media-store",
         "type": "github"
       }
@@ -152,16 +150,15 @@
         ]
       },
       "locked": {
-        "lastModified": 1796155256,
+        "lastModified": 1796219368,
         "narHash": "sha256-eusNM2XsHjFJ3LmqzH4V+f2SM72OT7j7oy55SZF/8L0=",
         "owner": "sashee",
         "repo": "monitoring-platform",
-        "rev": "24784f60a18a96de541c6ffb667f5d2484f9307e",
+        "rev": "296fc774d23b9db0b5b94ab6fc70308256224f25",
         "type": "github"
       },
       "original": {
         "owner": "sashee",
-        "ref": "chore/flake",
         "repo": "monitoring-platform",
         "type": "github"
       }
@@ -288,16 +285,15 @@
         ]
       },
       "locked": {
-        "lastModified": 1796159818,
+        "lastModified": 1796220177,
         "narHash": "sha256-KlH0zMz+SNDZPk8Ph01ET0Pd05uqn0LSuOiyWHEuoSo=",
         "owner": "sashee",
         "repo": "pw-mgr",
-        "rev": "8d1591ace39a0a0d0c9c1f80a9f7dc645a7a122a",
+        "rev": "39e1cc88d8205ba9e2a1e6f66f772fa216748d1a",
         "type": "github"
       },
       "original": {
         "owner": "sashee",
-        "ref": "flake",
         "repo": "pw-mgr",
         "type": "github"
       }
