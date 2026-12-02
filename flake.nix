@@ -10,22 +10,19 @@
     # package set (pkgsRpi on aarch64). So the `follows` only keep second copies of nixpkgs,
     # unstable and iroh-pipe out of the lock; nothing here uses what those flakes build with
     # them.
-    #
-    # TEMPORARY: the `/<branch>` refs point at the unmerged flake conversions. When those land,
-    # drop the refs and bump the lock to the merged commits.
 
     # The sandboxed tool environment (nix-utils/lib.nix) and its sandbox VM suite. The flake lives
     # in nix-utils/, so with `dir=` the input's path IS that directory: `${dotfiles}/lib.nix`,
     # not `${dotfiles}/nix-utils/lib.nix`. Its own nixGL input stays its own; both hosts pass
     # `nixgl = null`.
     dotfiles = {
-      url = "github:sashee/dotfiles/flake?dir=nix-utils";
+      url = "github:sashee/dotfiles?dir=nix-utils";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.unstable.follows = "nixpkgs-unstable";
     };
     # OTLP measurement receiver for the Pi (unix socket only), and the clock-correcting collector.
     monitoring-platform = {
-      url = "github:sashee/monitoring-platform/chore/flake";
+      url = "github:sashee/monitoring-platform";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     # The password manager's backend for the Pi (unix socket only), on e2ee-store.
@@ -33,13 +30,13 @@
     # Its e2ee-store is deliberately NOT shared with media-store's: each app keeps the pin it is
     # tested with, and e2ee-store-pins checks that the two can differ.
     pw-mgr = {
-      url = "github:sashee/pw-mgr/flake";
+      url = "github:sashee/pw-mgr";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.iroh-pipe.follows = "iroh-pipe";
     };
     # The media library for the Pi: the same backend as pw-mgr, consumed the same way.
     media-store = {
-      url = "github:sashee/media-store/flake";
+      url = "github:sashee/media-store";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.iroh-pipe.follows = "iroh-pipe";
     };
