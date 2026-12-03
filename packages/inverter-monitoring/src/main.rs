@@ -2,28 +2,32 @@
 //! monitoring-platform receiver.
 //!
 //! Unlike its sibling `system-metrics`, this is a daemon: finding the port costs tens of seconds
-//! of probing, and the unit under test answers a fixed four-command cycle every minute. So it
+//! of probing, and the unit under test answers a fixed command sequence every minute. So it
 //! connects once and stays connected, and the systemd unit restarts it 15 minutes after any
 //! exit.
 //!
-//! ## What ends a run, and what does not
+//! ## Valid, invalid and fatal cycles
 //!
-//! `spec/features/inverter-monitoring/inverter-monitoring.md` says both "discard the message on
-//! [CRC] failure" and "every failure exits the unit"; those cannot both be literally true, and
-//! the spec's own `link_discarded_frames` counter -- "CRC failures since connect" -- only has a
-//! value to report under the first reading. So failures are split:
+//! Each cycle sends [`POLL_SEQUENCE`] -- `QMOD`, `QPIGS`, `QPIGS2`, `QPIWS`, `QPIGS`, `QMOD` --
+//! and every command in it, whatever the ones before it said. What came back then decides the
+//! cycle, per `spec/features/inverter-monitoring/inverter-monitoring.md`:
 //!
-//! * **Transient.** A bad CRC, a command that times out, a payload whose field widths moved, a
-//!   NAK, a receiver that cannot be reached. The cycle degrades: the affected keys go null, a
-//!   counter moves, the reason is logged, and the loop continues. A single bit flipped by line
-//!   noise costs one field, not fifteen minutes of darkness.
+//! * **Valid.** Every command answered with a payload that parses, neither `QMOD` said `P`, and
+//!   neither `QPIGS` is all zeroes. Published, built from the first answer of each command.
+//! * **Invalid.** Anything else: a timeout, a bad frame, a NAK, an unparseable payload, a `P`, an
+//!   all-zero `QPIGS`. Not published at all, not even partly -- the deployed unit restarts itself
+//!   at dusk and dawn, and the cycles around a restart carry zeroes that look like readings. Every
+//!   exchange is logged with its timing instead, the link counters move, and the loop continues.
+//!   A bit flipped by line noise costs one cycle, not fifteen minutes of darkness.
 //! * **Fatal.** No inverter found at startup, an I/O error on the port (the adapter was
-//!   unplugged), or [`MAX_SILENT_CYCLES`] consecutive cycles that read nothing at all. The
-//!   process exits non-zero and systemd restarts it after `RestartSec`.
+//!   unplugged), or a cycle in which nothing answered at all. The process exits non-zero and
+//!   systemd restarts it after `RestartSec`.
 //!
-//! The middle case is what the silent-cycle counter exists for: a port that is open but answers
-//! nothing is indistinguishable from a healthy one on any single command, and without it a
-//! yanked-then-replaced cable would leave this process reporting all-null rows forever.
+//! The silent cycle is the one invalid cycle that is also fatal, as "every failure exits the
+//! unit" asks. A port that is open but answers nothing looks healthy on any single command;
+//! without this a yanked-then-replaced cable would leave the process polling a dead line
+//! forever. Every night ends this way too: the unit's controller runs on PV, and at dusk it simply
+//! stops answering.
 
 mod crc;
 mod discover;
@@ -39,8 +43,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use discover::{Candidate, Probe};
+use parse::{ModeReading, Qpigs, Qpigs2, Qpiws};
 use port::{Opened, SerialPort, Transport};
-use protocol::{parse_response, Command, Response, LIVE_COMMANDS, STATIC_COMMANDS};
+use protocol::{parse_response, Command, Response, POLL_SEQUENCE, STATIC_COMMANDS};
 use record::{Cycle, Link, Record, Value};
 
 const DEFAULT_SOCKET: &str = "/run/monitoring-platform/monitoring-platform.sock";
@@ -52,10 +57,6 @@ const DEFAULT_BY_ID_DIR: &str = "/dev/serial/by-id";
 const DEFAULT_STATE_DIR: &str = "/var/lib/inverter-monitoring";
 const REMEMBERED_FILE: &str = "last-device";
 const BAUD: u32 = 2400;
-
-/// Consecutive cycles that read nothing before the port is declared dead. Three rather than one
-/// so a wedged adapter is distinguishable from a unit that missed a single exchange.
-const MAX_SILENT_CYCLES: u32 = 3;
 
 /// Pause between discovery attempts inside the startup window. Short, because the thing being
 /// waited for is udev finishing, which takes seconds.
@@ -178,14 +179,6 @@ fn seconds(raw: &str, name: &str) -> Result<Duration, String> {
 
 // ---------------------------------------------------------------------------------------------
 
-/// A failure of one exchange.
-enum Failure {
-    /// The cycle degrades and the loop continues.
-    Transient(String),
-    /// The port is gone; the process exits and systemd restarts it.
-    Fatal(String),
-}
-
 /// Everything that outlives one cycle.
 struct Session {
     /// The by-path key: what the remembered-device file holds and what `inverter.device`
@@ -198,9 +191,9 @@ struct Session {
     discarded_frames: u64,
     /// NAKs since connect. Counted, not remembered: a NAKed command is asked again on its next
     /// turn, because a NAK is not always permanent -- the deployed unit NAKs `QPIGS2` for a
-    /// cycle or two after entering power-on mode and answers it normally afterwards. The spec
-    /// polls the live commands every minute and re-reads the static ones every hour; neither
-    /// leaves room to stop asking.
+    /// cycle or two around a restart and answers it normally afterwards. The spec polls the live
+    /// commands every minute and re-reads the static ones every hour; neither leaves room to stop
+    /// asking.
     unsupported_commands: u64,
     identity: Vec<(&'static str, Option<String>)>,
 }
@@ -215,85 +208,275 @@ impl Session {
     }
 }
 
-/// Send one command and return its payload, or `None` if the unit NAKed it.
+/// What came back for one command.
+#[derive(Debug, Clone, PartialEq)]
+enum Answer {
+    Payload(Vec<u8>),
+    Nak,
+    /// Nothing arrived before the deadline.
+    TimedOut(Duration),
+    /// Something arrived and did not survive [`parse_response`]: a bad CRC, a frame that is not
+    /// a response. Kept whole, because the bytes are what the log is for.
+    BadFrame { frame: Vec<u8>, error: String },
+}
+
+/// Send one command and read what comes back.
+///
+/// `Err` is the port itself failing -- the adapter is gone -- and is fatal to the run. Anything
+/// the unit can say, silence included, is an [`Answer`].
 fn exchange<T: Transport>(
     transport: &mut T,
     command: Command,
     timeout: Duration,
-) -> Result<Option<Vec<u8>>, Failure> {
+) -> Result<Answer, String> {
     transport
         .write_request(&command.request())
-        .map_err(|e| Failure::Fatal(format!("writing {}: {e}", command.text())))?;
+        .map_err(|e| format!("writing {}: {e}", command.text()))?;
 
-    let frame = transport
+    let Some(frame) = transport
         .read_frame(timeout)
-        .map_err(|e| Failure::Fatal(format!("reading {}: {e}", command.text())))?
-        .ok_or_else(|| {
-            Failure::Transient(format!("{} timed out after {:?}", command.text(), timeout))
-        })?;
+        .map_err(|e| format!("reading {}: {e}", command.text()))?
+    else {
+        return Ok(Answer::TimedOut(timeout));
+    };
 
-    match parse_response(&frame) {
-        Ok(Response::Payload(payload)) => Ok(Some(payload)),
-        Ok(Response::Nak) => Ok(None),
-        Err(error) => Err(Failure::Transient(format!("{}: {error}", command.text()))),
-    }
+    Ok(match parse_response(&frame) {
+        Ok(Response::Payload(payload)) => Answer::Payload(payload),
+        Ok(Response::Nak) => Answer::Nak,
+        Err(error) => Answer::BadFrame { frame, error: error.to_string() },
+    })
 }
 
-/// One command, with the session's bookkeeping applied. `None` means "no usable answer"; the
-/// caller nulls the corresponding fields.
+/// One identity command, with the session's bookkeeping applied. `None` means "no usable
+/// answer", and the attribute is left off until the next refresh.
 fn read_command<T: Transport>(
     transport: &mut T,
     session: &mut Session,
     command: Command,
     timeout: Duration,
 ) -> Result<Option<Vec<u8>>, String> {
-    match exchange(transport, command, timeout) {
-        Ok(Some(payload)) => Ok(Some(payload)),
-        Ok(None) => {
-            eprintln!("inverter-monitoring: {} answered NAK; null for this cycle", command.text());
+    Ok(match exchange(transport, command, timeout)? {
+        Answer::Payload(payload) => Some(payload),
+        Answer::Nak => {
+            eprintln!("inverter-monitoring: {} answered NAK", command.text());
             session.unsupported_commands += 1;
-            Ok(None)
+            None
         }
-        Err(Failure::Transient(reason)) => {
-            // Every transient failure is a discarded frame from the link's point of view,
-            // whether the CRC failed or the frame never arrived. Both mean one exchange's worth
-            // of data did not survive the wire.
+        // Every failed exchange is a discarded frame from the link's point of view, whether the
+        // CRC failed or the frame never arrived: one exchange's worth of data did not survive.
+        Answer::TimedOut(after) => {
             session.discarded_frames += 1;
-            eprintln!("inverter-monitoring: discarding {reason}");
-            Ok(None)
+            eprintln!("inverter-monitoring: discarding {} timed out after {after:?}", command.text());
+            None
         }
-        Err(Failure::Fatal(reason)) => Err(reason),
+        Answer::BadFrame { error, .. } => {
+            session.discarded_frames += 1;
+            eprintln!("inverter-monitoring: discarding {}: {error}", command.text());
+            None
+        }
+    })
+}
+
+/// One request of the poll sequence and what came back, timed from the start of the cycle.
+#[derive(Debug, Clone, PartialEq)]
+struct Exchange {
+    command: Command,
+    sent: Duration,
+    /// When the answer arrived, or when waiting for it was given up.
+    received: Duration,
+    answer: Answer,
+}
+
+/// One run of [`POLL_SEQUENCE`].
+#[derive(Debug)]
+struct Polled {
+    started_at: SystemTime,
+    exchanges: Vec<Exchange>,
+}
+
+/// Send the whole poll sequence.
+///
+/// Every command is sent whatever the ones before it said. An invalid cycle is logged in full,
+/// and the answers after the first bad one are what shows how a restart unfolds -- which part of
+/// the unit went down first, and how long `QMOD` took to say so.
+fn poll<T: Transport>(transport: &mut T, timeout: Duration) -> Result<Polled, String> {
+    let started_at = SystemTime::now();
+    let origin = Instant::now();
+    let exchanges = POLL_SEQUENCE
+        .iter()
+        .map(|&command| {
+            let sent = origin.elapsed();
+            let answer = exchange(transport, command, timeout)?;
+            Ok(Exchange { command, sent, received: origin.elapsed(), answer })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(Polled { started_at, exchanges })
+}
+
+/// A payload, parsed.
+enum Reading {
+    Mode(ModeReading),
+    Qpigs(Qpigs),
+    Qpigs2(Qpigs2),
+    Qpiws(Qpiws),
+}
+
+/// One answer, judged on its own.
+struct Verdict {
+    reading: Option<Reading>,
+    /// Why this answer makes the cycle invalid, if it does.
+    problem: Option<String>,
+    /// A timeout, a bad frame or an unparseable payload: an exchange whose data did not survive.
+    discarded: bool,
+    nak: bool,
+}
+
+/// The spec's invalidity rules that a single answer can break.
+fn judge(command: Command, answer: &Answer) -> Verdict {
+    let fail = |problem: String| Verdict {
+        reading: None,
+        problem: Some(problem),
+        discarded: true,
+        nak: false,
+    };
+    let payload = match answer {
+        Answer::Payload(payload) => payload,
+        Answer::Nak => {
+            return Verdict {
+                reading: None,
+                problem: Some("answered NAK".to_owned()),
+                discarded: false,
+                nak: true,
+            };
+        }
+        Answer::TimedOut(after) => return fail(format!("timed out after {after:?}")),
+        Answer::BadFrame { error, .. } => return fail(error.clone()),
+    };
+
+    let parsed = match command {
+        Command::Qmod => parse::parse_qmod(payload).map(Reading::Mode),
+        Command::Qpigs => parse::parse_qpigs(payload).map(Reading::Qpigs),
+        Command::Qpigs2 => parse::parse_qpigs2(payload).map(Reading::Qpigs2),
+        Command::Qpiws => parse::parse_qpiws(payload).map(Reading::Qpiws),
+        other => Err(format!("{} is not a poll command", other.text())),
+    };
+    let reading = match parsed {
+        Ok(reading) => reading,
+        Err(reason) => return fail(format!("unparseable: {reason}")),
+    };
+
+    let problem = match &reading {
+        Reading::Mode(mode) if mode.code == 'P' => Some("is P (power on)".to_owned()),
+        Reading::Qpigs(_) if parse::is_all_zero(payload) => Some("is all zeroes".to_owned()),
+        _ => None,
+    };
+    Verdict { reading: Some(reading), problem, discarded: false, nak: false }
+}
+
+/// What one poll sequence amounts to.
+#[derive(Debug, Default)]
+struct Assessment {
+    /// Built from the first answer of each command. Complete whenever `problems` is empty.
+    cycle: Cycle,
+    /// Why the cycle may not be published, in wire order. Empty means it is valid.
+    problems: Vec<String>,
+    /// Nothing answered at all: the invalid cycle that also ends the run.
+    silent: bool,
+    discarded: u64,
+    naks: u64,
+}
+
+/// Decide a cycle from its exchanges. Pure: the clock and the port are behind it.
+fn assess(exchanges: &[Exchange]) -> Assessment {
+    let verdicts: Vec<Verdict> =
+        exchanges.iter().map(|exchange| judge(exchange.command, &exchange.answer)).collect();
+
+    let problems = verdicts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, verdict)| {
+            verdict.problem.as_ref().map(|problem| format!("{} {problem}", label(exchanges, index)))
+        })
+        .collect();
+    let silent = !exchanges.is_empty()
+        && exchanges.iter().all(|exchange| matches!(exchange.answer, Answer::TimedOut(_)));
+    let discarded = verdicts.iter().filter(|verdict| verdict.discarded).count() as u64;
+    let naks = verdicts.iter().filter(|verdict| verdict.nak).count() as u64;
+
+    // The first of each, per the spec. The repeats exist to be checked, not reported.
+    let cycle = verdicts.into_iter().filter_map(|verdict| verdict.reading).fold(
+        Cycle::default(),
+        |cycle, reading| match reading {
+            Reading::Mode(mode) if cycle.mode.is_none() => Cycle { mode: Some(mode), ..cycle },
+            Reading::Qpigs(qpigs) if cycle.qpigs.is_none() => Cycle { qpigs: Some(qpigs), ..cycle },
+            Reading::Qpigs2(qpigs2) if cycle.qpigs2.is_none() => {
+                Cycle { qpigs2: Some(qpigs2), ..cycle }
+            }
+            Reading::Qpiws(qpiws) if cycle.qpiws.is_none() => Cycle { qpiws: Some(qpiws), ..cycle },
+            _ => cycle,
+        },
+    );
+
+    Assessment { cycle, problems, silent, discarded, naks }
+}
+
+/// `QPIGS#2` for the second `QPIGS` of the sequence. A command sent once is just its name.
+fn label(exchanges: &[Exchange], index: usize) -> String {
+    let command = exchanges[index].command;
+    let same = |exchange: &&Exchange| exchange.command == command;
+    if exchanges.iter().filter(same).count() < 2 {
+        return command.text().to_owned();
+    }
+    let nth = exchanges[..=index].iter().filter(same).count();
+    format!("{}#{nth}", command.text())
+}
+
+/// The log lines for an invalid cycle: why, when, and every exchange with its timing.
+///
+/// Timings are milliseconds from the start of the cycle; the start itself is wall-clock, so a
+/// block can be lined up against the records either side of it.
+fn describe_invalid(polled: &Polled, problems: &[String]) -> Vec<String> {
+    let started = polled
+        .started_at
+        .duration_since(UNIX_EPOCH)
+        .map(|at| format!("{}.{:03}", at.as_secs(), at.subsec_millis()))
+        .unwrap_or_else(|_| "before the unix epoch".to_owned());
+    let header = format!(
+        "invalid cycle started at {started}, not published: {}",
+        problems.join("; ")
+    );
+    let lines = polled.exchanges.iter().enumerate().map(|(index, exchange)| {
+        let name = label(&polled.exchanges, index);
+        let sent = exchange.sent.as_millis();
+        let at = exchange.received.as_millis();
+        match &exchange.answer {
+            Answer::Payload(payload) => {
+                format!("  {name:<8} sent +{sent}ms received +{at}ms {}", render(payload))
+            }
+            Answer::Nak => format!("  {name:<8} sent +{sent}ms received +{at}ms NAK"),
+            Answer::TimedOut(after) => {
+                format!("  {name:<8} sent +{sent}ms no answer by +{at}ms (timed out after {after:?})")
+            }
+            Answer::BadFrame { frame, error } => format!(
+                "  {name:<8} sent +{sent}ms received +{at}ms bad frame ({error}): {}",
+                hex(frame)
+            ),
+        }
+    });
+    std::iter::once(header).chain(lines).collect()
+}
+
+/// A payload as text when it is text, and as hex when it is not -- the case worth seeing exactly.
+fn render(payload: &[u8]) -> String {
+    if payload.iter().all(|byte| byte.is_ascii_graphic() || *byte == b' ') {
+        format!("{:?}", String::from_utf8_lossy(payload))
+    } else {
+        format!("hex {}", hex(payload))
     }
 }
 
-/// The four live commands.
-fn poll_cycle<T: Transport>(
-    transport: &mut T,
-    session: &mut Session,
-    timeout: Duration,
-) -> Result<Cycle, String> {
-    let mut cycle = Cycle::default();
-    for command in LIVE_COMMANDS {
-        let Some(payload) = read_command(transport, session, command, timeout)? else {
-            continue;
-        };
-        // A payload that will not parse is the same class of event as a bad CRC: something on
-        // the line or in the firmware is not what this parser was written against, and guessing
-        // is worse than a null.
-        let parsed = match command {
-            Command::Qmod => parse::parse_qmod(&payload).map(|m| cycle.mode = Some(m)),
-            Command::Qpigs => parse::parse_qpigs(&payload).map(|q| cycle.qpigs = Some(q)),
-            Command::Qpigs2 => parse::parse_qpigs2(&payload).map(|q| cycle.qpigs2 = Some(q)),
-            Command::Qpiws => parse::parse_qpiws(&payload).map(|q| cycle.qpiws = Some(q)),
-            _ => Ok(()),
-        };
-        if let Err(reason) = parsed {
-            session.discarded_frames += 1;
-            eprintln!("inverter-monitoring: discarding {reason}");
-        }
-    }
-    cycle.link = session.link();
-    Ok(cycle)
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ")
 }
 
 /// The five identity commands, whose answers become resource attributes.
@@ -517,28 +700,29 @@ fn run(options: Options) -> Result<(), String> {
     };
     session.identity = read_identity(&mut transport, &mut session, options.response_timeout)?;
 
-    let mut silent_cycles = 0u32;
     let mut last_static = Instant::now();
     let started = Instant::now();
 
     for tick in 0u64.. {
-        let cycle = poll_cycle(&mut transport, &mut session, options.response_timeout)?;
+        let polled = poll(&mut transport, options.response_timeout)?;
+        let assessment = assess(&polled.exchanges);
+        session.discarded_frames += assessment.discarded;
+        session.unsupported_commands += assessment.naks;
 
-        if cycle.is_empty() {
-            silent_cycles += 1;
-            if silent_cycles >= MAX_SILENT_CYCLES {
-                return Err(format!(
-                    "{} answered nothing for {silent_cycles} consecutive cycles",
-                    session.device
-                ));
-            }
+        if assessment.problems.is_empty() {
+            let cycle = Cycle { link: session.link(), ..assessment.cycle };
+            let mut records = vec![record::status_record(&cycle)];
+            records.extend(record::flag_records(&cycle));
+            publish(&options, &resource_attributes(&options, &session), &records);
         } else {
-            silent_cycles = 0;
+            for line in describe_invalid(&polled, &assessment.problems) {
+                eprintln!("inverter-monitoring: {line}");
+            }
         }
 
-        let mut records = vec![record::status_record(&cycle)];
-        records.extend(record::flag_records(&cycle));
-        publish(&options, &resource_attributes(&options, &session), &records);
+        if assessment.silent {
+            return Err(format!("{} answered nothing for a whole cycle", session.device));
+        }
 
         if options.once {
             return Ok(());
@@ -555,7 +739,7 @@ fn run(options: Options) -> Result<(), String> {
         }
 
         // Anchored to the start rather than sleeping a fixed interval after each cycle: the
-        // cycle itself takes about a second of wire time, which a plain sleep would add to
+        // cycle itself takes about 1.5 seconds of wire time, which a plain sleep would add to
         // every interval until the samples had drifted a minute off the hour.
         let next = started + options.interval * (tick as u32 + 1);
         if let Some(remaining) = next.checked_duration_since(Instant::now()) {
@@ -635,80 +819,169 @@ mod tests {
         assert!(parse_args(args(&["--help"]).into_iter()).unwrap().is_none());
     }
 
-    /// The whole four-command cycle against a unit that answers everything.
-    #[test]
-    fn a_good_cycle_reads_all_four_commands() {
-        let mut port = FakePort::answering(vec![
+    const QPIGS2_SAMPLE: &[u8] = b"05.4 212.5 01156 ";
+    /// What the deployed unit reports on an ordinary day: line fail and EEPROM fault.
+    const QPIWS_USUAL: &[u8] = b"000001000000000001000000000000000000";
+
+    /// What the deployed unit sends for QPIGS while it restarts.
+    fn zeroed(payload: &[u8]) -> Vec<u8> {
+        payload.iter().map(|b| if b.is_ascii_digit() { b'0' } else { *b }).collect()
+    }
+
+    /// A healthy unit's answers to the whole sequence, in wire order.
+    fn healthy() -> Vec<Option<Vec<u8>>> {
+        vec![
             Some(build_response(b"B")),
             Some(build_response(QPIGS_SAMPLE)),
-            Some(build_response(b"05.4 212.5 01156 ")),
-            Some(build_response(b"000000000000000000000000000000000000")),
-        ]);
-        let mut session = session();
-        let cycle = poll_cycle(&mut port, &mut session, TIMEOUT).unwrap();
-
-        assert!(!cycle.is_empty());
-        assert_eq!(cycle.qpigs.as_ref().unwrap().battery_voltage, 54.2);
-        assert_eq!(cycle.qpigs2.as_ref().unwrap().pv2_charging_power, 1156);
-        assert_eq!(session.discarded_frames, 0);
-        assert_eq!(
-            port.written,
-            LIVE_COMMANDS.iter().map(|c| c.request()).collect::<Vec<_>>()
-        );
-    }
-
-    /// The central claim of the failure taxonomy: a corrupt frame costs one command, not the run.
-    #[test]
-    fn a_bad_crc_is_counted_and_the_rest_of_the_cycle_continues() {
-        let mut corrupt = build_response(QPIGS_SAMPLE);
-        let last = corrupt.len() - 3;
-        corrupt[last] ^= 0xFF;
-
-        let mut port = FakePort::answering(vec![
+            Some(build_response(QPIGS2_SAMPLE)),
+            Some(build_response(QPIWS_USUAL)),
+            Some(build_response(QPIGS_SAMPLE)),
             Some(build_response(b"B")),
-            Some(corrupt),
-            Some(build_response(b"05.4 212.5 01156 ")),
-            Some(build_response(b"000000000000000000000000000000000000")),
-        ]);
-        let mut session = session();
-        let cycle = poll_cycle(&mut port, &mut session, TIMEOUT).unwrap();
-
-        assert_eq!(session.discarded_frames, 1);
-        assert!(cycle.qpigs.is_none(), "the corrupt frame must not be parsed");
-        assert!(cycle.mode.is_some(), "the commands around it must still be read");
-        assert!(cycle.qpigs2.is_some());
-        assert!(cycle.qpiws.is_some());
+        ]
     }
 
-    /// A NAK costs its command one cycle, never the ones after it. This is the deployed unit's
-    /// behaviour after entering power-on mode: QPIGS2 NAKs once, then answers. A producer that
-    /// remembered the NAK reported pv2 as null until something restarted it.
+    /// The healthy answers with the one at `index` -- a position in POLL_SEQUENCE -- replaced.
+    fn with_answer(index: usize, reply: Option<Vec<u8>>) -> Vec<Option<Vec<u8>>> {
+        let mut replies = healthy();
+        replies[index] = reply;
+        replies
+    }
+
+    fn sequence_requests(cycles: usize) -> Vec<Vec<u8>> {
+        (0..cycles).flat_map(|_| POLL_SEQUENCE.iter().map(|c| c.request())).collect()
+    }
+
+    fn poll_and_assess(port: &mut FakePort) -> (Polled, Assessment) {
+        let polled = poll(port, TIMEOUT).unwrap();
+        let assessment = assess(&polled.exchanges);
+        (polled, assessment)
+    }
+
+    #[test]
+    fn the_sequence_brackets_the_cycle_with_qmod_and_qpigs() {
+        let texts: Vec<&str> = POLL_SEQUENCE.iter().map(|c| c.text()).collect();
+        assert_eq!(texts, ["QMOD", "QPIGS", "QPIGS2", "QPIWS", "QPIGS", "QMOD"]);
+    }
+
+    /// The repeats are there to be checked. What gets published is the first answer of each,
+    /// even when the second one differs -- a reading can move in the second between them.
+    #[test]
+    fn a_healthy_cycle_is_valid_and_built_from_the_first_answers() {
+        let later = String::from_utf8(QPIGS_SAMPLE.to_vec()).unwrap().replace("54.20", "53.10");
+        let mut replies = with_answer(4, Some(build_response(later.as_bytes())));
+        replies[5] = Some(build_response(b"L"));
+        let mut port = FakePort::answering(replies);
+
+        let (_, assessment) = poll_and_assess(&mut port);
+
+        assert_eq!(assessment.problems, Vec::<String>::new());
+        assert!(!assessment.silent);
+        assert_eq!((assessment.discarded, assessment.naks), (0, 0));
+        assert_eq!(assessment.cycle.mode.unwrap().code, 'B');
+        assert_eq!(assessment.cycle.qpigs.as_ref().unwrap().battery_voltage, 54.2);
+        assert_eq!(assessment.cycle.qpigs2.as_ref().unwrap().pv2_charging_power, 1156);
+        assert_eq!(assessment.cycle.qpiws.as_ref().unwrap().asserted_count(), 2);
+        assert_eq!(port.written, sequence_requests(1));
+    }
+
+    /// Every rule in the spec, one at a time, each against an otherwise healthy cycle. The
+    /// positions are the ones a restart actually hits: the second QPIGS going to zero is a
+    /// restart that began mid-cycle, after the first QPIGS had already answered normally.
+    #[test]
+    fn each_rule_on_its_own_invalidates_the_cycle() {
+        let mut corrupt = build_response(QPIGS_SAMPLE);
+        corrupt[10] ^= 0xFF;
+        // (position, reply, problem, discarded, naks)
+        let cases = [
+            (0, Some(build_response(b"P")), "QMOD#1 is P (power on)", 0, 0),
+            (5, Some(build_response(b"P")), "QMOD#2 is P (power on)", 0, 0),
+            (1, Some(build_response(&zeroed(QPIGS_SAMPLE))), "QPIGS#1 is all zeroes", 0, 0),
+            (4, Some(build_response(&zeroed(QPIGS_SAMPLE))), "QPIGS#2 is all zeroes", 0, 0),
+            (2, Some(build_response(b"NAK")), "QPIGS2 answered NAK", 0, 1),
+            (3, None, "QPIWS timed out after", 1, 0),
+            (1, Some(corrupt), "QPIGS#1 CRC mismatch", 1, 0),
+            (0, Some(build_response(b"BB")), "QMOD#1 unparseable: QMOD payload is 2 byte(s)", 1, 0),
+            (2, Some(build_response(b"05.4 212.5 01156")), "QPIGS2 unparseable:", 1, 0),
+        ];
+        for (position, reply, problem, discarded, naks) in cases {
+            let mut port = FakePort::answering(with_answer(position, reply));
+            let (_, assessment) = poll_and_assess(&mut port);
+
+            assert_eq!(assessment.problems.len(), 1, "{problem}: {:?}", assessment.problems);
+            assert!(
+                assessment.problems[0].starts_with(problem),
+                "expected {problem:?}, got {:?}",
+                assessment.problems[0]
+            );
+            assert!(!assessment.silent, "{problem}: one bad answer is not a silent cycle");
+            assert_eq!((assessment.discarded, assessment.naks), (discarded, naks), "{problem}");
+            // The rest of the sequence is still sent: the log is only worth having whole.
+            assert_eq!(port.written, sequence_requests(1), "{problem}");
+        }
+    }
+
+    /// The other side of the rules. A mode that is not P is a reading, whatever it is; so is a
+    /// QPIWS with no bits set, which on a unit with a grid is simply a good day.
+    #[test]
+    fn other_modes_and_a_clear_warning_word_are_valid() {
+        for code in [b"S", b"D", b"C", b"L", b"Z"] {
+            let mut replies = with_answer(0, Some(build_response(code)));
+            replies[5] = Some(build_response(code));
+            let (_, assessment) = poll_and_assess(&mut FakePort::answering(replies));
+            assert_eq!(assessment.problems, Vec::<String>::new(), "mode {code:?}");
+        }
+        let replies = with_answer(3, Some(build_response(&[b'0'; 36])));
+        let (_, assessment) = poll_and_assess(&mut FakePort::answering(replies));
+        assert_eq!(assessment.problems, Vec::<String>::new());
+    }
+
+    /// What a dawn restart looked like on the deployed unit, all in one cycle. Every problem is
+    /// reported, not just the first.
+    #[test]
+    fn a_restart_reports_every_problem_in_wire_order() {
+        let zero = build_response(&zeroed(QPIGS_SAMPLE));
+        let replies = vec![
+            Some(build_response(b"P")),
+            Some(zero.clone()),
+            Some(build_response(b"NAK")),
+            Some(build_response(&[b'0'; 36])),
+            Some(zero),
+            None,
+        ];
+        let (_, assessment) = poll_and_assess(&mut FakePort::answering(replies));
+        let expected = [
+            "QMOD#1 is P (power on)",
+            "QPIGS#1 is all zeroes",
+            "QPIGS2 answered NAK",
+            "QPIGS#2 is all zeroes",
+            "QMOD#2 timed out after",
+        ];
+        assert_eq!(assessment.problems.len(), expected.len(), "{:?}", assessment.problems);
+        for (got, want) in assessment.problems.iter().zip(expected) {
+            assert!(got.starts_with(want), "expected {want:?}, got {got:?}");
+        }
+        assert!(!assessment.silent);
+    }
+
+    /// A NAK costs its cycle, never the ones after it. The deployed unit NAKs QPIGS2 around a
+    /// restart and then answers it again; a producer that remembered the NAK would report pv2 as
+    /// null until something restarted it.
     #[test]
     fn a_nak_does_not_latch_the_next_cycles_query() {
-        fn cycle(qpigs2: &[u8]) -> Vec<Option<Vec<u8>>> {
-            vec![
-                Some(build_response(b"B")),
-                Some(build_response(QPIGS_SAMPLE)),
-                Some(build_response(qpigs2)),
-                Some(build_response(b"000000000000000000000000000000000000")),
-            ]
-        }
-        let mut port = FakePort::answering([cycle(b"NAK"), cycle(b"05.4 212.5 01156 ")].concat());
-        let mut session = session();
+        let replies = [with_answer(2, Some(build_response(b"NAK"))), healthy()].concat();
+        let mut port = FakePort::answering(replies);
 
-        let first = poll_cycle(&mut port, &mut session, TIMEOUT).unwrap();
-        assert!(first.qpigs2.is_none());
-        assert!(first.qpigs.is_some());
-        assert_eq!(session.unsupported_commands, 1);
+        let (_, first) = poll_and_assess(&mut port);
+        assert_eq!(first.problems.len(), 1);
         // A NAK is not a discarded frame: nothing was lost, the unit answered.
-        assert_eq!(session.discarded_frames, 0);
+        assert_eq!((first.discarded, first.naks), (0, 1));
 
-        let second = poll_cycle(&mut port, &mut session, TIMEOUT).unwrap();
-        assert_eq!(second.qpigs2.as_ref().unwrap().pv2_charging_power, 1156);
-        assert_eq!(session.unsupported_commands, 1, "an answer is not a NAK");
+        let (_, second) = poll_and_assess(&mut port);
+        assert_eq!(second.problems, Vec::<String>::new());
+        assert_eq!(second.cycle.qpigs2.as_ref().unwrap().pv2_charging_power, 1156);
         assert_eq!(
             port.written,
-            LIVE_COMMANDS.iter().chain(&LIVE_COMMANDS).map(|c| c.request()).collect::<Vec<_>>(),
+            sequence_requests(2),
             "QPIGS2 must be sent again on the cycle after its NAK"
         );
     }
@@ -741,31 +1014,69 @@ mod tests {
         );
     }
 
-    /// A firmware that widens a field is a parse failure, and must degrade like a CRC failure
-    /// rather than take the process down.
+    /// The one invalid cycle that ends the run: nothing answered at all.
     #[test]
-    fn an_unparsable_payload_is_transient() {
-        let mut port = FakePort::answering(vec![
-            Some(build_response(b"B")),
-            Some(build_response(b"nonsense")),
-            Some(build_response(b"05.4 212.5 01156 ")),
-            Some(build_response(b"000000000000000000000000000000000000")),
-        ]);
-        let mut session = session();
-        let cycle = poll_cycle(&mut port, &mut session, TIMEOUT).unwrap();
-        assert_eq!(session.discarded_frames, 1);
-        assert!(cycle.qpigs.is_none());
-        assert!(!cycle.is_empty());
+    fn a_cycle_where_nothing_answers_is_silent() {
+        let (_, assessment) = poll_and_assess(&mut FakePort::answering(vec![None; 6]));
+        assert!(assessment.silent);
+        assert_eq!(assessment.problems.len(), 6);
+        assert_eq!(assessment.discarded, 6);
     }
 
+    /// Anything at all coming back -- even a frame that fails its CRC, even a NAK -- means the
+    /// unit is there, and the cycle is merely invalid.
     #[test]
-    fn a_cycle_that_reads_nothing_is_reported_as_empty() {
-        let mut port = FakePort::answering(vec![None, None, None, None]);
-        let mut session = session();
-        let cycle = poll_cycle(&mut port, &mut session, TIMEOUT).unwrap();
-        assert!(cycle.is_empty());
-        assert_eq!(session.discarded_frames, 4);
-        assert_eq!(cycle.link.discarded_frames, 4);
+    fn one_answer_of_any_kind_is_not_silence() {
+        let mut corrupt = build_response(b"B");
+        corrupt[1] ^= 0xFF;
+        for answer in [corrupt, build_response(b"NAK"), build_response(b"B")] {
+            let mut replies = vec![None; 6];
+            replies[0] = Some(answer);
+            let (_, assessment) = poll_and_assess(&mut FakePort::answering(replies));
+            assert!(!assessment.silent);
+            assert!(!assessment.problems.is_empty());
+        }
+    }
+
+    /// The log block is the evidence for what a restart looks like from the outside, so it must
+    /// carry every exchange, its timing, and bytes that are not text as bytes.
+    #[test]
+    fn an_invalid_cycle_is_described_exchange_by_exchange() {
+        let at = |ms: u64| Duration::from_millis(ms);
+        let exchange = |command, sent, received, answer| Exchange {
+            command,
+            sent: at(sent),
+            received: at(received),
+            answer,
+        };
+        let polled = Polled {
+            started_at: UNIX_EPOCH + Duration::from_millis(1_796_291_325_732),
+            exchanges: vec![
+                exchange(Command::Qmod, 0, 40, Answer::Payload(b"S".to_vec())),
+                exchange(Command::Qpigs, 40, 510, Answer::Payload(QPIGS_SAMPLE.to_vec())),
+                exchange(Command::Qpigs2, 510, 580, Answer::Nak),
+                exchange(Command::Qpiws, 580, 2580, Answer::TimedOut(at(2000))),
+                exchange(
+                    Command::Qpigs,
+                    2580,
+                    3050,
+                    Answer::BadFrame { frame: vec![0x28, 0x00, 0x0d], error: "CRC mismatch".into() },
+                ),
+                exchange(Command::Qmod, 3050, 3090, Answer::Payload(vec![0x00])),
+            ],
+        };
+        let problems = assess(&polled.exchanges).problems;
+        let lines = describe_invalid(&polled, &problems);
+
+        assert_eq!(lines.len(), 7, "{lines:#?}");
+        assert!(lines[0].starts_with("invalid cycle started at 1796291325.732, not published: "));
+        assert!(lines[0].contains("QPIGS2 answered NAK"), "{}", lines[0]);
+        assert!(lines[1].contains("QMOD#1") && lines[1].contains("sent +0ms received +40ms \"S\""));
+        assert!(lines[2].contains("QPIGS#1") && lines[2].contains("\"000.0 00.0 226.7"));
+        assert!(lines[3].contains("sent +510ms received +580ms NAK"), "{}", lines[3]);
+        assert!(lines[4].contains("no answer by +2580ms (timed out after 2s)"), "{}", lines[4]);
+        assert!(lines[5].contains("bad frame (CRC mismatch): 28 00 0d"), "{}", lines[5]);
+        assert!(lines[6].contains("QMOD#2") && lines[6].contains("hex 00"), "{}", lines[6]);
     }
 
     #[test]

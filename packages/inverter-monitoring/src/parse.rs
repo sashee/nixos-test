@@ -160,6 +160,18 @@ pub fn parse_qpigs(payload: &[u8]) -> Result<Qpigs, String> {
     })
 }
 
+/// Whether every digit in a payload is `0`.
+///
+/// What the deployed unit sends for `QPIGS` while it restarts: a well-formed frame with a valid
+/// CRC and nothing in it. No real reading looks like that. The controller that answers is
+/// powered from the battery, PV or grid, and whichever it runs on shows up as a non-zero
+/// voltage. A payload with no digits at all is not "all zeroes", it is malformed, and the parser
+/// has already said so.
+pub fn is_all_zero(payload: &[u8]) -> bool {
+    let mut digits = payload.iter().filter(|byte| byte.is_ascii_digit()).peekable();
+    digits.peek().is_some() && digits.all(|digit| *digit == b'0')
+}
+
 /// `QPIGS2`, PV2 status. Three fields and a trailing space, 17 bytes.
 #[derive(Debug, PartialEq)]
 pub struct Qpigs2 {
@@ -429,6 +441,29 @@ mod tests {
     fn the_longer_firmware_payload_is_rejected_until_someone_looks_at_it() {
         let extended = [SAMPLE, b" 0 01 0000 00.0"].concat();
         assert!(parse_qpigs(&extended).is_err());
+    }
+
+    /// The restart frame: the documented layout with every digit zeroed. It parses -- which is
+    /// why it needs its own check -- and that check must not fire on a frame with any reading in it.
+    #[test]
+    fn only_a_frame_with_every_digit_zero_is_all_zero() {
+        let restart: Vec<u8> =
+            SAMPLE.iter().map(|b| if b.is_ascii_digit() { b'0' } else { *b }).collect();
+        assert!(parse_qpigs(&restart).is_ok());
+        assert!(is_all_zero(&restart));
+
+        assert!(!is_all_zero(SAMPLE));
+        // One non-zero digit anywhere -- here the heat sink's last -- is a reading.
+        let mut one_digit = restart.clone();
+        one_digit[57] = b'1';
+        assert!(!is_all_zero(&one_digit));
+        // A status bit counts too: the device status fields are digits like any other.
+        let mut one_bit = restart.clone();
+        one_bit[85] = b'1';
+        assert!(!is_all_zero(&one_bit));
+        // Nothing to be zero is not the same as zero.
+        assert!(!is_all_zero(b""));
+        assert!(!is_all_zero(b" . "));
     }
 
     #[test]

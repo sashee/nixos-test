@@ -7,7 +7,7 @@
 #
 # The difference that shapes this module is the lifecycle. system-metrics is a Type=oneshot on a
 # timer; this is a long-running service, because finding the port costs tens of seconds of
-# probing and the unit answers a fixed four-command cycle every minute. So the unit restarts on
+# probing and the unit answers a fixed command sequence every minute. So the unit restarts on
 # exit rather than being triggered, and -- unlike its sibling -- it CAN be watched by
 # system-metrics' own `system.unit` record, since a long-running service that is `active` means
 # something (see the `units` option there for why a oneshot cannot be).
@@ -269,10 +269,11 @@ in
         spec/features/inverter-monitoring/inverter-monitoring.md.
 
         Only reached for the failures the producer treats as fatal -- no inverter found, an I/O
-        error on the port, or three consecutive cycles that read nothing. A bad CRC or a
-        command that times out does not come here: it nulls its fields, moves
-        `link_discarded_frames`, and the loop continues. Fifteen minutes of darkness is the
-        right price for "the adapter is gone" and much too high a one for a flipped bit.
+        error on the port, or a cycle in which nothing answered at all, which is also how every
+        night starts. A bad CRC, a NAK or a command that times out does not come here: the cycle
+        is invalid, so it is logged instead of published, a `link_*` counter moves, and the loop
+        continues. Fifteen minutes of darkness is the right price for "the adapter is gone" and
+        much too high a one for a flipped bit.
       '';
     };
 
