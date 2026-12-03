@@ -20,9 +20,21 @@ pub enum Command {
 pub const STATIC_COMMANDS: [Command; 5] =
     [Command::Qid, Command::Qvfw, Command::Qvfw3, Command::Qmn, Command::Qgmn];
 
-/// The four polled commands.
-pub const LIVE_COMMANDS: [Command; 4] =
-    [Command::Qmod, Command::Qpigs, Command::Qpigs2, Command::Qpiws];
+/// One poll cycle, in wire order.
+///
+/// `QMOD` and `QPIGS` are asked twice, bracketing the rest. The deployed unit restarts itself
+/// at dusk and dawn when PV is too weak to hold it up, and its answers go bad partway through a
+/// cycle: `QPIGS` comes back all zeroes, `QPIGS2` NAKs, `QPIWS` clears every bit, and `QMOD` only
+/// says `P` some time later. A second read after the others is what catches a restart that
+/// began after the first one.
+pub const POLL_SEQUENCE: [Command; 6] = [
+    Command::Qmod,
+    Command::Qpigs,
+    Command::Qpigs2,
+    Command::Qpiws,
+    Command::Qpigs,
+    Command::Qmod,
+];
 
 impl Command {
     pub fn text(self) -> &'static str {

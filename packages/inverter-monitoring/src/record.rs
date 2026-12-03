@@ -60,8 +60,11 @@ pub struct Link {
     pub unsupported_commands: u64,
 }
 
-/// Everything one poll cycle managed to read. Each part is independently optional: a command
-/// that timed out, NAKed or failed its CRC contributes nulls and does not stop the others.
+/// The readings of one poll cycle, from the first answer to each command.
+///
+/// Each part is optional because a record must still have a shape when one is missing -- the
+/// spec allows any field to be absent. The producer itself only publishes complete cycles: one
+/// with a command that timed out, NAKed or failed its CRC is invalid and not published at all.
 #[derive(Debug, Default)]
 pub struct Cycle {
     pub mode: Option<ModeReading>,
@@ -69,17 +72,6 @@ pub struct Cycle {
     pub qpigs2: Option<Qpigs2>,
     pub qpiws: Option<Qpiws>,
     pub link: Link,
-}
-
-impl Cycle {
-    /// Whether anything at all came back. A cycle that read nothing is the signal the caller
-    /// counts towards giving up on the port.
-    pub fn is_empty(&self) -> bool {
-        self.mode.is_none()
-            && self.qpigs.is_none()
-            && self.qpigs2.is_none()
-            && self.qpiws.is_none()
-    }
 }
 
 /// Every key the status record can carry, always in this order and always present.
