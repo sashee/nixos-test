@@ -16,7 +16,12 @@ let
 in
 
 {
-  imports = [ ../../modules/common-desktop.nix ];
+  imports = [
+    ../../modules/common-desktop.nix
+    # The LUKS devices themselves are in hardware-configuration.nix; this makes every one of
+    # them pass discards through (spec: "all drives are opened with discard allowed").
+    ../../modules/luks-allow-discards.nix
+  ];
 
   # mkDefault like the rpi: VM tests set their own hostName/stateVersion.
   networking.hostName = lib.mkDefault "anya-feher-laptop";

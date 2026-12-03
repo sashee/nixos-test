@@ -25,14 +25,15 @@ let
       outputs = { self, common }:
         let
           # Writes the builder's NIX_BUILD_CORES, which is what makes the loop's `--cores 1`
-          # observable from the test. Chained ahead of leaf rather than left as a second
-          # root so the build order below stays a total order -- two independent
-          # derivations would make the expected order depend on a topo-sort tie-break.
+          # observable from the test, and on a second line the cgroup the builder ran in.
+          # Chained ahead of leaf rather than left as a second root so the build order below
+          # stays a total order -- two independent derivations would make the expected order
+          # depend on a topo-sort tie-break.
           cores = derivation {
             name = "obo-cores";
             system = "${system}";
             builder = "${builder}";
-            args = [ "-c" "echo $NIX_BUILD_CORES > $out" ];
+            args = [ "-c" "echo $NIX_BUILD_CORES > $out; read -r cg < /proc/self/cgroup; echo \"$cg\" >> $out" ];
           };
           leaf = derivation {
             name = "obo-leaf";
@@ -183,6 +184,15 @@ nixpkgs.lib.nixos.runTest {
             if "auto-upgrade: [" in line and "] " in line
         ]
 
+    def obo_cores_output():
+        """obo-cores' output lines: its NIX_BUILD_CORES, then its builder's cgroup."""
+        return machine.succeed(f"""
+          set -eu
+          drv=$(nix eval --raw '{toplevel_attr}.drvPath')
+          d=$(nix-store --query --requisites "$drv" | grep -F obo-cores.drv)
+          cat "$(nix-store --query --outputs "$d")"
+        """).strip().splitlines()
+
     install_flake("${flakeGood}")
 
     with subtest("every outstanding derivation is built, one per nix process"):
@@ -219,13 +229,17 @@ nixpkgs.lib.nixos.runTest {
         # as NIX_BUILD_CORES, and obo-cores writes it out. This is the flag that actually
         # bounds a build -- nixpkgs' cargo hook passes NIX_BUILD_CORES as `-j`, which is
         # what put two 1.1 GiB rustc processes in the same OOM.
-        got = machine.succeed(f"""
-          set -eu
-          drv=$(nix eval --raw '{toplevel_attr}.drvPath')
-          d=$(nix-store --query --requisites "$drv" | grep -F obo-cores.drv)
-          cat "$(nix-store --query --outputs "$d")"
-        """).strip()
+        got = obo_cores_output()[0]
         assert got == "1", f"builds ran with NIX_BUILD_CORES={got!r}, want '1'"
+
+    with subtest("the builds run in the nix slice, inside the upgrade's own unit"):
+        # spec/features/system/system.md, "Nix CPU and IO scheduling". The upgrade runs as
+        # root, and a root nix client builds in-process rather than through nix-daemon, so
+        # the builders are children of the loop's `nix build` and share
+        # nixos-upgrade.service's cgroup. That is why modules/nix-settings.nix puts the unit
+        # itself in the slice: placing nix-daemon there alone would not cover the nightly.
+        got = obo_cores_output()[1]
+        assert got == "0::/nix.slice/nixos-upgrade.service", f"the build ran in {got!r}"
 
     with subtest("the build loop caps concurrent jobs at one"):
         # A text assertion, unlike the cores check above, because it cannot be made

@@ -130,9 +130,11 @@ let
           printf '%s\n' "$out"
         }
 
-        # Runs beside a build and kills it if the floor is crossed. Killing the *client* is
-        # what stops the work: the builder is a child of nix-daemon, not of this script, and
-        # the daemon tears its worker down when the client disconnects. SIGTERM rather than
+        # Runs beside a build and kills it if the floor is crossed. Killing the `nix build` is
+        # what stops the work: the upgrade runs as root, so nix builds in-process and the
+        # builder is that process's child, not this script's (tests/auto-upgrade-prebuild.nix
+        # pins the cgroup it runs in), and nix takes its builders down with it when
+        # terminated. SIGTERM rather than
         # SIGKILL deliberately -- nix cleans up its build directory on a graceful shutdown
         # but leaks the whole tree when killed outright, which on a nearly-full disk is the
         # opposite of helpful (tests/nix-build-dir-cleanup.nix documents that leak).
@@ -314,7 +316,7 @@ in
         test would abort before building anything.
 
         *Available*, not free: this is `df`'s figure, which excludes the ext4 root reserve
-        (1.27 GB on the Pi -- larger than this threshold). `nix-daemon` builds as root and
+        (1.27 GB on the Pi -- larger than this threshold). The upgrade's nix runs as root and
         can spend that reserve, so tripping here leaves it intact as headroom for the
         cleanup that follows, rather than stopping at a cliff edge. A full store filesystem
         has corrupted this host's nix database before.
@@ -347,7 +349,7 @@ in
         the margin comes from. At the fastest fill ever observed on this host (348 MB/min),
         five seconds costs 29 MB of overshoot against a 1 GiB floor -- 2.9% -- and going to
         one second would recover 23 MB of that. Raising minFreeBytes is roughly 20x more
-        effective per unit of cost, and the dominant lag is the daemon's teardown after the
+        effective per unit of cost, and the dominant lag is nix's teardown after the
         kill, not the sampling.
       '';
     };

@@ -675,6 +675,9 @@
         dirtyBytes = 67108864;             # 64 MiB
         dirtyBackgroundBytes = 16777216;   # 16 MiB
         journalMaxUse = "256M";
+        # The exact Pi kernel need not drive QEMU's SATA/USB/SD/NVMe controllers; the
+        # rpi5-x86-system twin checks the scheduler rule against them.
+        emulatedDisks = false;
       };
       # The measurement producer against the receiver the Pi actually deploys. Slow here (TCG),
       # which is why the same file also runs as a generic x86 check.
@@ -1453,11 +1456,17 @@
         };
         inherit nixpkgs pkgs stateVersion;
       };
-      # spec/features/system.md: the shared values, asserted on the base module
-      # that declares them (the -anya variant covers the real host config).
+      # spec/features/system.md: the shared values, asserted on the base modules
+      # that declare them (the -anya variant covers the real host config).
       systemTest = import ./tests/system.nix {
         inherit nixpkgs pkgs stateVersion;
-        machineModule = ./modules/laptop-base.nix;
+        machineModule = {
+          imports = [
+            ./modules/laptop-base.nix
+            ./modules/io-scheduler.nix
+            ./modules/nix-settings.nix
+          ];
+        };
         dirtyBytes = 268435456;            # 256 MiB
         dirtyBackgroundBytes = 67108864;   #  64 MiB
       };
@@ -1649,6 +1658,10 @@
         # state itself is asserted in tests/anya-feher-laptop.nix.
         bluetooth = false;
       };
+      anyaFeherLaptopLuksDiscardsTest = import ./tests/luks-discards.nix {
+        inherit nixpkgs pkgs stateVersion;
+        machineModule = anyaFeherLaptopSystemModule;
+      };
       anyaFeherLaptopMonitoringAutoUpgradeTest = import ./tests/monitoring/auto-upgrade.nix {
         inherit nixpkgs pkgs stateVersion;
         commonDesktopModule = anyaFeherLaptopDesktopNode;
@@ -1809,6 +1822,7 @@
         anya-feher-laptop-wifi = anyaFeherLaptopWifiTest;
         anya-feher-laptop-iroh-ssh = anyaFeherLaptopIrohSshTest;
         anya-feher-laptop-system = anyaFeherLaptopSystemTest;
+        anya-feher-laptop-luks-discards = anyaFeherLaptopLuksDiscardsTest;
         anya-feher-laptop-monitoring-auto-upgrade = anyaFeherLaptopMonitoringAutoUpgradeTest;
         anya-feher-laptop-monitoring-disk-space = anyaFeherLaptopMonitoringDiskSpaceTest;
         anya-feher-laptop-monitoring-generations = anyaFeherLaptopMonitoringGenerationsTest;

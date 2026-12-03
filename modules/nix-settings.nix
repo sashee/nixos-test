@@ -47,6 +47,29 @@ let
       esac
     '';
   };
+
+  # spec/features/gc.md: every GC ends with an fstrim. The flags are those of util-linux's
+  # own fstrim.service (the weekly services.fstrim timer) -- same filesystems, unsupported
+  # ones skipped silently -- plus a 1 MiB minimum extent.
+  #
+  # Why trim after the GC at all: the GC is what frees the space the next build writes into,
+  # and a flash device that is never told writes into it slowly. Measured on the Pi's SD card
+  # 2026-12-03: ~9 MB/s sustained writes before an fstrim, 35 MB/s after.
+  #
+  # Why the minimum: ext4 sends one discard per free extent, and the cost is per command. A
+  # laptop NVMe with nix-churned free space took ~45 min for a full trim (412k free extents,
+  # ~5 ms each); 89% of those extents are under 1 MiB but hold only a third of the space. The
+  # weekly timer keeps its default minimum and trims the rest: ext4 skips an already-trimmed
+  # group only when the new minimum is not smaller than the last run's (fs/ext4/mballoc.c),
+  # so the weekly run re-walks everything. The Pi is unaffected either way -- ext4 raises the
+  # minimum to the device's discard granularity, 4 MiB on its SD card.
+  fstrimAfterGc = lib.concatStringsSep " " [
+    (lib.getExe' pkgs.util-linux "fstrim")
+    "--listed-in /etc/fstab:/proc/self/mountinfo"
+    "--verbose"
+    "--quiet-unsupported"
+    "--minimum 1M"
+  ];
 in
 {
   options.common.nixSettings = {
@@ -128,6 +151,39 @@ in
       # it, since an upgrade that OOMs does not reboot, so the orphan still faces the next
       # upgrade. tests/nix-build-dir-cleanup.nix pins the inherited behaviour so a future
       # shadowing regression fails rather than going quiet.
+
+      # spec/features/system/system.md, "Nix CPU and IO scheduling": nix work -- builds, the
+      # GC, the nightly upgrade -- yields CPU and disk to everything else on the machine.
+      #
+      # A slice of its own at the top level, beside system.slice and user.slice, rather than
+      # lower weights on the units where they already sit: a weight only competes with its
+      # siblings. A weight-20 nix-daemon inside system.slice would lose to the other services,
+      # but system.slice as a whole would still be an equal peer of user.slice, so on a laptop
+      # a build would keep taking half the CPU from the desktop. On the Pi there is a second
+      # reason: system.slice there has no cpu controller of its own (measured 2026-12-03), so
+      # every system service competes thread by thread -- four rustc threads against the
+      # media-store tunnel's one or two is what stalled the music.
+      #
+      # No dash in the name: systemd reads `a-b.slice` as a child of `a.slice`.
+      #
+      # IOWeight is only enforced on disks whose scheduler is BFQ (modules/io-scheduler.nix);
+      # mq-deadline and none ignore it. Measured on the Pi's SD card under BFQ, a background
+      # reader in a weight-20 top-level slice slowed a 32 MiB read from system.slice to 1.3x
+      # its idle time; at weight 100, 2x; under mq-deadline, 35x.
+      systemd.slices.nix = {
+        description = "Nix builds, upgrades and garbage collection (background priority)";
+        sliceConfig = {
+          CPUWeight = 20;
+          IOWeight = 20;
+        };
+      };
+
+      # Builds requested by non-root clients (the Makefile's test runs, `nixos-rebuild --sudo`)
+      # run as children of the daemon, so they land in the slice with it. Root clients do not
+      # go through the daemon at all -- nix opens the store in-process whenever the caller can
+      # write /nix/var/nix -- which is why nix-gc and nixos-upgrade are placed separately
+      # below, and why a `sudo nixos-rebuild` builds outside the slice, in the caller's session.
+      systemd.services.nix-daemon.serviceConfig.Slice = "nix.slice";
     }
 
     # Guarded on nix.gc.automatic even though it is set true just above, because a host or
@@ -141,7 +197,31 @@ in
       # plus "weekly".
       systemd.timers.nix-gc.timerConfig.OnBootSec = cfg.gcOnBootDelay;
 
-      systemd.services.nix-gc.serviceConfig.ExecCondition = lib.getExe skipIfUpgrading;
+      systemd.services.nix-gc.serviceConfig = {
+        ExecCondition = lib.getExe skipIfUpgrading;
+
+        # The GC deletes as root in-process, so its IO is its own unit's.
+        Slice = "nix.slice";
+
+        # ExecStartPost, so the trim is part of the GC run: the upgrade's
+        # After=nix-gc.service waits for it, and a run the ExecCondition skipped trims
+        # nothing (ExecStartPost cannot run unless ExecStart did). "-" because a failed trim
+        # must not fail the GC (spec/features/gc.md): nix-gc is monitored, and filesystems
+        # fstrim cannot handle -- a LUKS volume opened without discards, a VM's 9p store --
+        # are routine. mkAfter, so modules/monitoring.nix's success marker -- also an
+        # ExecStartPost -- records the GC before the trim starts: a trim cut short by a
+        # shutdown must not make a completed GC look like it never ran.
+        ExecStartPost = lib.mkAfter [ "-${fstrimAfterGc}" ];
+      };
+    })
+
+    # The nightly upgrade runs as root, so its builds happen inside this unit, as children of
+    # the prebuild loop's `nix build`, rather than under nix-daemon
+    # (tests/auto-upgrade-prebuild.nix pins which cgroup they land in). Guarded like nix-gc
+    # above: nixpkgs only defines the unit when auto-upgrade is on, and a Slice= on a unit
+    # that does not otherwise exist would create one systemd refuses to load.
+    (lib.mkIf config.system.autoUpgrade.enable {
+      systemd.services.nixos-upgrade.serviceConfig.Slice = "nix.slice";
     })
   ];
 }

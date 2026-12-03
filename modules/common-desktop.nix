@@ -1,6 +1,7 @@
 {
   imports = [
     ./nix-settings.nix
+    ./io-scheduler.nix
     ./locale.nix
     ./laptop-base.nix
     ./wifi.nix

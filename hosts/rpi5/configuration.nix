@@ -44,6 +44,7 @@ in
 {
   imports = [
     ../../modules/nix-settings.nix
+    ../../modules/io-scheduler.nix
     ../../modules/doh.nix
     ../../modules/restic.nix
     ../../modules/auto-upgrade.nix
