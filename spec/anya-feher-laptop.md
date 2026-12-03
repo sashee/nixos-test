@@ -11,6 +11,8 @@
 * lid close or inactivity locks
 * system and keyboard language is Hungarian
 * LUKS with boot password to unlock the encrypted main drive
+    * all drives are opened with discard allowed
+        * why? => fstrim otherwise can't work
 * bluetooth disabled
 * keyboard layout: Hungarian default, easy switch to Colemak
 
