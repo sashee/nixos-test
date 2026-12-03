@@ -429,14 +429,14 @@ nixpkgs.lib.nixos.runTest {
         assert "fake nixos-rebuild" not in upgrade_log(), upgrade_log()
 
     with subtest("the killed build's partial output is reclaimed"):
-        # The floor is a trigger, not a barrier: the build keeps writing until the daemon
+        # The floor is a trigger, not a barrier: the build keeps writing until nix
         # finishes tearing it down, so available space dips slightly past it (396 MiB
         # against a 400 MiB floor when this was written -- the overshoot is the teardown,
         # not the sampling). Asserting "still above the floor" would therefore be asserting
         # that the kill is instantaneous, which it is not.
         #
         # What matters instead is that the space comes back. keep-failed is false, so the
-        # daemon deletes the partial output once the client is gone -- but asynchronously,
+        # partial output is deleted once the build is torn down -- but asynchronously,
         # which is why this waits rather than sampling immediately. A guard that left its
         # partial output behind on every trip would depress the disk a little further every
         # night, and the next trip would come sooner: the wipe-loop shape, arrived at from

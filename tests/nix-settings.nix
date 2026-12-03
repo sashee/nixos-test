@@ -1,5 +1,19 @@
 { nixpkgs, pkgs, stateVersion, extraModule ? { }, gcOptions, gcDates }:
 
+let
+  # A derivation that records the cgroup its builder runs in. /bin/sh rather than a store
+  # path: it is in nix's default sandbox paths, so the expression needs no store path the
+  # guest would have to register first. Without use-cgroups the build gets no cgroup
+  # namespace, so /proc/self/cgroup shows the full path.
+  sliceProbe = pkgs.writeText "slice-probe.nix" ''
+    derivation {
+      name = "slice-probe";
+      system = builtins.currentSystem;
+      builder = "/bin/sh";
+      args = [ "-c" "read -r cg < /proc/self/cgroup; echo \"$cg\" > $out" ];
+    }
+  '';
+in
 nixpkgs.lib.nixos.runTest {
   name = "nix-settings";
   hostPkgs = pkgs;
@@ -12,11 +26,29 @@ nixpkgs.lib.nixos.runTest {
     networking.hostName = "nix-settings";
 
     system.stateVersion = stateVersion;
+
+    # A filesystem whose disk accepts discards, so the GC's fstrim has something to report:
+    # QEMU passes discards through only with discard=unmap, and the guest's other filesystems
+    # (the 9p/overlay store, tmpfs) are ones fstrim skips as unsupported.
+    virtualisation.emptyDiskImages = [{
+      size = 64;
+      driveConfig.driveExtraOpts.discard = "unmap";
+      driveConfig.deviceExtraOpts.serial = "trimdisk";
+    }];
+    virtualisation.fileSystems."/trimdisk" = {
+      device = "/dev/disk/by-id/virtio-trimdisk";
+      fsType = "ext4";
+      autoFormat = true;
+    };
   };
 
   testScript = ''
     machine.start()
     machine.wait_for_unit("multi-user.target")
+
+    # Out of the store before the GC subtest below runs: the guest's store registers only
+    # the system closure, so a GC deletes every path the test script alone refers to.
+    machine.succeed("cp ${sliceProbe} /tmp/slice-probe.nix")
 
     machine.succeed("systemctl is-enabled nix-gc.timer")
     machine.succeed("systemctl is-active nix-gc.timer")
@@ -54,5 +86,50 @@ nixpkgs.lib.nixos.runTest {
         machine.succeed("systemctl start nix-gc.service", timeout=900)
         machine.succeed("systemctl show nix-gc.service -p Result --value | grep -qx success")
         machine.fail("journalctl -u nix-gc.service --no-pager | grep -F 'skipping this run'")
+
+    with subtest("each GC ends with an fstrim of free extents of 1 MiB and up"):
+        # spec/features/gc.md. Behavioural on /trimdisk: the GC the subtest above started
+        # trimmed it, as part of the same run.
+        import re
+        gc_log = machine.succeed("journalctl -u nix-gc.service --no-pager -o cat")
+        assert re.search(r"^/trimdisk: .* trimmed on ", gc_log, re.M), gc_log
+
+        # The rest is read off the unit: the weekly timer's flags plus the minimum, and "-"
+        # (ignore_errors=yes) so a filesystem fstrim cannot handle never fails the GC.
+        post = machine.succeed("systemctl show nix-gc.service -p ExecStartPost --value")
+        entry = next(e for e in post.split("}") if "fstrim" in e)
+        for want in [
+            "--listed-in /etc/fstab:/proc/self/mountinfo",
+            "--quiet-unsupported",
+            "--minimum 1M",
+            "ignore_errors=yes",
+        ]:
+            assert want in entry, f"{want!r} missing from {entry!r}"
+
+    with subtest("nix work runs in a top-level background slice"):
+        # spec/features/system/system.md, "Nix CPU and IO scheduling". Top level, beside
+        # system.slice and user.slice, because a weight only competes with its siblings.
+        assert machine.succeed("systemctl show nix.slice -p Slice --value").strip() == "-.slice"
+        for unit in ["nix-daemon.service", "nix-gc.service"]:
+            got = machine.succeed(f"systemctl show {unit} -p Slice --value").strip()
+            assert got == "nix.slice", f"{unit} runs in {got!r}"
+
+        # From the kernel, not from systemctl: systemd reports the configured weight either
+        # way, and only the cgroup files show that the cpu and io controllers are on at the
+        # top level and the values reached them. nix-daemon is socket-activated and an empty
+        # slice has no cgroup, so start it first.
+        machine.succeed("systemctl start nix-daemon.service")
+        assert machine.succeed("cat /sys/fs/cgroup/nix.slice/cpu.weight").strip() == "20"
+        assert machine.succeed("head -n1 /sys/fs/cgroup/nix.slice/io.weight").strip() == "default 20"
+
+    with subtest("a build through the daemon runs in the slice"):
+        # Builders are forked by the daemon and inherit its cgroup -- checked from inside a
+        # real build rather than assumed. NIX_REMOTE=daemon because this client is root, and
+        # a root client would otherwise build in-process, in the test shell's own cgroup.
+        out = machine.succeed(
+            "NIX_REMOTE=daemon nix-build --no-out-link --option substitute false /tmp/slice-probe.nix"
+        ).strip()
+        cgroup = machine.succeed(f"cat {out}").strip()
+        assert cgroup.startswith("0::/nix.slice/nix-daemon.service"), cgroup
   '';
 }

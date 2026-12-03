@@ -1,6 +1,7 @@
 { nixpkgs, pkgs, stateVersion, machineModule, dirtyBytes, dirtyBackgroundBytes
 , bluetooth ? true
 , journalMaxUse ? null
+, emulatedDisks ? true
 }:
 
 # The shared System feature (spec/features/system/system.md): zram swap, the
@@ -18,6 +19,12 @@
 # Only the rpi5 spec asks for a cap (its 29 GB SD cannot afford journald's ~10%-of-the-disk
 # default), so unlike dirtyBytes this has no laptop counterpart to pass -- hence the default
 # rather than a required argument.
+#
+# `emulatedDisks`: whether to attach the SATA/USB/SD/NVMe disks the IO scheduler rule is
+# checked against. Off only for the aarch64 rpi node: it boots the exact Pi kernel, which is
+# built for the Pi's own hardware and need not drive these emulated controllers. That node
+# still checks what only it can -- that the deployed kernel ships a working BFQ and gives the
+# nix slice its weight -- and the rule itself is the same file on every host.
 nixpkgs.lib.nixos.runTest {
   name = "system";
   hostPkgs = pkgs;
@@ -30,6 +37,28 @@ nixpkgs.lib.nixos.runTest {
 
     networking.hostName = "system-test";
     system.stateVersion = stateVersion;
+
+    # One disk on each kind of controller the IO scheduler rule tells apart, backed by QEMU's
+    # null driver: no image files, reads return zeroes. SATA (AHCI) and USB both surface as
+    # sd*, the SD card as mmcblk*, NVMe as nvme*; the root disk is virtio (vda).
+    virtualisation.qemu.options = nixpkgs.lib.optionals emulatedDisks (
+      let
+        nullDisk = name: "-blockdev driver=null-co,node-name=${name},size=67108864,read-zeroes=on";
+      in
+      [
+        "-device ahci,id=ahci0"
+        (nullDisk "sata0")
+        "-device ide-hd,drive=sata0,bus=ahci0.0"
+        "-device qemu-xhci,id=xhci0"
+        (nullDisk "usb0")
+        "-device usb-storage,drive=usb0,bus=xhci0.0"
+        "-device sdhci-pci"
+        (nullDisk "sd0")
+        "-device sd-card,drive=sd0"
+        (nullDisk "nvme0")
+        "-device nvme,drive=nvme0,serial=nvme0"
+      ]
+    );
   };
 
   testScript = ''
@@ -70,6 +99,51 @@ nixpkgs.lib.nixos.runTest {
     # the timer is armed in this boot, not only linked into timers.target.
     assert machine.succeed("systemctl is-enabled fstrim.timer").strip() == "enabled"
     machine.succeed("systemctl is-active fstrim.timer")
+
+    with subtest("BFQ is loaded at boot"):
+        # Every disk lists the schedulers the kernel has registered, and bfq is a module, so
+        # seeing it means it was loaded -- by boot.kernelModules, before anything could ask
+        # for it. On the aarch64 node this is also the check that the deployed Pi kernel ships
+        # a working BFQ at all.
+        machine.succeed("grep -qw bfq /sys/block/vda/queue/scheduler")
+
+    with subtest("the nix slice's IO weight reaches BFQ"):
+        # The value BFQ enforces, read from the kernel. systemd writes it when it creates the
+        # slice's cgroup, so it reads 20 only if BFQ was already loaded by then -- the
+        # ordering modules/io-scheduler.nix loads BFQ at boot for; otherwise BFQ's default of
+        # 100 would sit there unnoticed. nix-daemon is socket-activated: start it so the slice
+        # has a cgroup.
+        machine.succeed("systemctl start nix-daemon.service")
+        assert machine.succeed("head -n1 /sys/fs/cgroup/nix.slice/io.bfq.weight").strip() == "default 20"
+    ${nixpkgs.lib.optionalString emulatedDisks ''
+      with subtest("SATA, USB and SD disks use BFQ; NVMe and virtio keep the kernel default"):
+          # spec/features/system/system.md, "IO scheduler". The controllers' drivers are
+          # modules udev loads in stage 2, so wait for all four disks rather than racing them.
+          machine.wait_until_succeeds(
+              "test -e /sys/block/mmcblk0 && test -e /sys/block/nvme0n1"
+              " && test $(ls -d /sys/block/sd* | wc -l) -eq 2",
+              timeout=120,
+          )
+          machine.succeed("udevadm settle")
+
+          def scheduler(dev):
+              return machine.succeed(f"cat /sys/block/{dev}/queue/scheduler").strip()
+
+          def sd_disk_on(bus):
+              # SATA and USB both name their disks sd*; the sysfs path says which is which.
+              return machine.succeed(
+                  "for d in /sys/block/sd*; do"
+                  f" case $(readlink -f $d) in */{bus}*) basename $d;; esac;"
+                  " done"
+              ).strip()
+
+          sata, usb = sd_disk_on("ata"), sd_disk_on("usb")
+          assert sata and usb and sata != usb, (sata, usb)
+          for dev in [sata, usb, "mmcblk0"]:
+              assert "[bfq]" in scheduler(dev), f"{dev}: {scheduler(dev)}"
+          for dev in ["nvme0n1", "vda"]:
+              assert "[bfq]" not in scheduler(dev), f"{dev}: {scheduler(dev)}"
+    ''}
     ${nixpkgs.lib.optionalString (journalMaxUse != null) ''
       # the spec'd journal cap reached the config journald reads
       machine.succeed("grep -qE '^[[:space:]]*SystemMaxUse=${journalMaxUse}[[:space:]]*$' /etc/systemd/journald.conf")
