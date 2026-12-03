@@ -50,7 +50,9 @@ let
 
   # spec/features/gc.md: every GC ends with an fstrim. The flags are those of util-linux's
   # own fstrim.service (the weekly services.fstrim timer) -- same filesystems, unsupported
-  # ones skipped silently -- plus a 1 MiB minimum extent.
+  # ones skipped silently -- plus a 1 MiB minimum extent. Copied rather than read from that
+  # unit, which would mean reading a build output during evaluation; tests/nix-settings.nix
+  # compares them against the unit the running system has instead.
   #
   # Why trim after the GC at all: the GC is what frees the space the next build writes into,
   # and a flash device that is never told writes into it slowly. Measured on the Pi's SD card
@@ -188,9 +190,12 @@ in
 
     # Guarded on nix.gc.automatic even though it is set true just above, because a host or
     # test can force it off (tests/monitoring/rpi.nix and tests/monitoring/restic.nix both
-    # do). nixpkgs only defines the nix-gc units when automatic is set, so adding to them
-    # unconditionally would *create* a service carrying an ExecCondition and no ExecStart --
-    # which systemd refuses to load -- plus an orphan timer wanted by nothing.
+    # do). The timer is what needs it: nixpkgs defines nix-gc.timer only when automatic is
+    # set (its wantedBy comes from the service's startAt, empty otherwise), so an
+    # unconditional OnBootSec would create an orphan timer wanted by nothing. nix-gc.service
+    # itself exists whenever nix.enable is set. With automatic off nothing starts it -- no
+    # timer, and the upgrade's Wants= (modules/auto-upgrade.nix) is guarded the same way --
+    # so only a run started by hand goes without the guard, the slice and the trim below.
     (lib.mkIf config.nix.gc.automatic {
       # Boot trigger, on top of the periodic OnCalendar from nix.gc.dates. A timer with
       # both fires on whichever comes first, independently -- which is exactly "after boot"
@@ -206,11 +211,14 @@ in
         # ExecStartPost, so the trim is part of the GC run: the upgrade's
         # After=nix-gc.service waits for it, and a run the ExecCondition skipped trims
         # nothing (ExecStartPost cannot run unless ExecStart did). "-" because a failed trim
-        # must not fail the GC (spec/features/gc.md): nix-gc is monitored, and filesystems
-        # fstrim cannot handle -- a LUKS volume opened without discards, a VM's 9p store --
-        # are routine. mkAfter, so modules/monitoring.nix's success marker -- also an
-        # ExecStartPost -- records the GC before the trim starts: a trim cut short by a
-        # shutdown must not make a completed GC look like it never ran.
+        # must not fail the GC (spec/features/gc.md): nix-gc is monitored, and a trim can
+        # fail for reasons that say nothing about the collection -- a device erroring on
+        # discard, an ext4 whose block groups are smaller than the 1 MiB minimum (EINVAL;
+        # tests/nix-settings.nix fails one on purpose). Filesystems that cannot trim at all --
+        # a LUKS volume opened without discards, a VM's 9p store -- are not failures:
+        # --quiet-unsupported skips them with exit 0. mkAfter, so modules/monitoring.nix's
+        # success marker -- also an ExecStartPost -- records the GC before the trim starts: a
+        # trim cut short by a shutdown must not make a completed GC look like it never ran.
         ExecStartPost = lib.mkAfter [ "-${fstrimAfterGc}" ];
       };
     })
