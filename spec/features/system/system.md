@@ -6,6 +6,18 @@
 * vm.dirty_background_bytes = 67108864
 * fstrim timer is enabled
 
+### IO scheduler
+
+* for SATA/USB (`sd*`) and SD/eMMC (`mmcblk*`) disks => set to BFQ
+* otherwise keep the kernel default
+
+### Nix CPU and IO scheduling
+
+* applies to the gc, the auto-upgrade, and the nix-daemon
+* they go into a top-level systemd slice with this config:
+    * CPUWeight=20
+    * IOWeight=20
+
 ### Time synchronization
 
 * time synchronization is using chrony
