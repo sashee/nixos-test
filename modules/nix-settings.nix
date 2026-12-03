@@ -217,7 +217,7 @@ in
 
     # The nightly upgrade runs as root, so its builds happen inside this unit, as children of
     # the prebuild loop's `nix build`, rather than under nix-daemon
-    # (tests/auto-upgrade-prebuild.nix pins which cgroup they land in). Guarded like nix-gc
+    # (tests/auto-upgrade-disk-guard.nix pins which cgroup they land in). Guarded like nix-gc
     # above: nixpkgs only defines the unit when auto-upgrade is on, and a Slice= on a unit
     # that does not otherwise exist would create one systemd refuses to load.
     (lib.mkIf config.system.autoUpgrade.enable {

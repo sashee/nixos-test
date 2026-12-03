@@ -1,4 +1,4 @@
-{ nixpkgs, pkgs, stateVersion, globalTimeout ? 600 }:
+{ nixpkgs, pkgs, stateVersion, machineModule, globalTimeout ? 600 }:
 
 # spec/features/gc.md: "after boot it deletes old generations and runs gc".
 #
@@ -13,25 +13,30 @@
 # separates them is the journal -- systemd logs "Starting Nix Garbage Collector..." only when
 # the unit is actually triggered, and the guard logs "skipping this run" only when its
 # ExecCondition declines.
+#
+# The node is the deployed host configuration (machineModule): the guard, the units the GC
+# competes with, and the hooks hung off nix-gc (the monitoring marker, the after-GC trim) are
+# all the host's own. Only the delay and the size of the sweep are turned down.
 nixpkgs.lib.nixos.runTest {
   name = "nix-gc-boot-trigger";
   hostPkgs = pkgs;
   inherit globalTimeout;
 
-  nodes.machine = { ... }: {
-    imports = [ ../modules/nix-settings.nix ];
+  nodes.machine = { lib, ... }: {
+    imports = [ machineModule ];
 
     networking.hostName = "nix-gc-boot-trigger";
 
     # Short enough for a test to observe. On real hosts this is 15min, and every test node
     # built on a host config pushes it past the end of the run (testNodeBootGcDeferred in
     # flake.nix) so the boot GC does not gatecrash unrelated tests -- which is exactly why
-    # the behaviour needs a test that opts into it.
-    common.nixSettings.gcOnBootDelay = "5s";
+    # the behaviour needs a test that opts into it. mkForce to win over that deferral.
+    common.nixSettings.gcOnBootDelay = lib.mkForce "5s";
 
     # The guest sees the host's whole /nix/store over 9p; an unbounded collect would scale
     # with the developer's store size. The trigger is what is under test, not the sweep.
-    common.nixSettings.gcOptions = "--max-freed 1";
+    # mkForce because the host sets its own retention here.
+    common.nixSettings.gcOptions = lib.mkForce "--max-freed 1";
 
     system.stateVersion = stateVersion;
   };
@@ -52,8 +57,9 @@ nixpkgs.lib.nixos.runTest {
         )
         machine.succeed("systemctl show nix-gc.service -p Result --value | grep -qx success")
 
-        # This node has no nixos-upgrade.service, which is the guard's idle case: it must let
-        # the collection through rather than skip it.
+        # The host's nixos-upgrade.service exists but is idle -- its timer is daily and does
+        # not catch up on a first boot -- which is the guard's idle case: it must let the
+        # collection through rather than skip it.
         machine.fail("journalctl -u nix-gc.service --no-pager | grep -F 'skipping this run'")
   '';
 }

@@ -19,9 +19,10 @@
   # default weight, silently.
   boot.kernelModules = [ "bfq" ];
 
-  # Whole disks only (DEVTYPE=="disk"): partitions share their disk's queue and have no
-  # scheduler of their own. "change" too, so `udevadm trigger` re-applies it.
-  services.udev.extraRules = ''
-    ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd[a-z]*|mmcblk[0-9]*", ATTR{queue/scheduler}="bfq"
-  '';
+  # nixpkgs turns each pattern into a udev rule on add|change that only matches devices with a
+  # queue/scheduler -- whole disks, since partitions share their disk's queue and have none.
+  hardware.block.scheduler = {
+    "sd[a-z]*" = "bfq";
+    "mmcblk[0-9]*" = "bfq";
+  };
 }

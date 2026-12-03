@@ -175,8 +175,8 @@
       # (ceilings up to an hour), so it cannot be what keeps the GC out of a test.
       #
       # Only the delay moves: the timer and its OnBootSec= stay, which tests/nix-settings.nix
-      # asserts. The tests about the GC either build their own node (nix-gc-boot-trigger sets a
-      # 5s delay) or start nix-gc.service by hand. Priority 90 like the overrides above.
+      # asserts. The tests about the GC either force the delay back down (nix-gc-boot-trigger
+      # sets 5s) or start nix-gc.service by hand. Priority 90 like the overrides above.
       testNodeBootGcDeferred = { lib, ... }: {
         common.nixSettings.gcOnBootDelay = lib.mkOverride 90 "1d";
       };
@@ -612,7 +612,7 @@
         nixpkgs = nixrpi;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
-        extraModule = rpiSystemModule;
+        machineModule = rpiSystemModule;
         gcOptions = "--delete-old";
         # systemd normalises "weekly" to this; asserted verbatim like the other cadences.
         gcDates = "Mon *-*-* 00:00:00";
@@ -623,28 +623,29 @@
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
       };
-      # The four upgrade/GC-plumbing checks. Three of them build their own minimal node
-      # rather than taking rpiSystemModule -- their subject is the prebuild loop and the GC
-      # guard, not the host config -- but they run on both arches like every other test
-      # here, because this is the leg that decides: the constraints they encode are the
-      # Pi's, and the x86 twin is only the fast KVM preview of it.
+      # The four upgrade/GC-plumbing checks, all on the deployed config (rpiSystemModule) with
+      # only what a test must control replaced: the flake the upgrade builds, the rebuild,
+      # the GC's sweep. They run on both arches like every other test here, because this is
+      # the leg that decides: the constraints they encode are the Pi's, and the x86 twin is
+      # only the fast KVM preview of it.
       #
-      # TCG ceilings, not the files' KVM defaults. The two that run real `nix build`
-      # invocations in the guest -- each paying emulated process startup -- get the largest:
-      # auto-upgrade-prebuild for four of them plus an eval and two store queries, and
-      # auto-upgrade-disk-guard for the same shape on the deployed config, which it boots.
+      # TCG ceilings, not the files' KVM defaults, and each includes booting the full host
+      # config under emulation. The two that run real `nix build` invocations in the guest --
+      # each paying emulated process startup -- get the largest: auto-upgrade-prebuild for
+      # four of them plus an eval and two store queries, and auto-upgrade-disk-guard for the
+      # same shape plus a disk to fill.
       autoUpgradePrebuildTestRpi = import ./tests/auto-upgrade-prebuild.nix {
         nixpkgs = nixrpi;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
-        globalTimeout = 2400;
+        machineModule = rpiSystemModule;
+        flakeRef = "/etc/nixos#rpi5";
+        globalTimeout = 3000;
       };
-      # The disk guard on that same loop -- and the exception to the paragraph above: the
-      # guard reads `df /nix/store`, so the store's filesystem and nix.settings are part of
-      # what it measures and the node has to be the real host config. Only the flake it
-      # upgrades is fake. Boot cost of that config on top of the prebuild test's shape, plus
-      # room for the greedy derivation to write its way down to the floor -- synchronously,
-      # on an emulated disk -- hence the largest ceiling here.
+      # The disk guard on that same loop. The guard reads `df /nix/store`, so the store's
+      # filesystem and nix.settings are part of what it measures. The prebuild test's shape
+      # plus room for the greedy derivation to write its way down to the floor --
+      # synchronously, on an emulated disk -- hence the largest ceiling here.
       autoUpgradeDiskGuardTestRpi = import ./tests/auto-upgrade-disk-guard.nix {
         nixpkgs = nixrpi;
         pkgs = pkgsRpi;
@@ -657,13 +658,15 @@
         nixpkgs = nixrpi;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
-        globalTimeout = 1800;
+        machineModule = rpiSystemModule;
+        globalTimeout = 2400;
       };
       nixGcBootTriggerTestRpi = import ./tests/nix-gc-boot-trigger.nix {
         nixpkgs = nixrpi;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
-        globalTimeout = 1200;
+        machineModule = rpiSystemModule;
+        globalTimeout = 1800;
       };
       # spec/rpi-features.md overrides the shared writeback thresholds with a
       # quarter of the laptop values (SD-card backing store).
@@ -1230,7 +1233,7 @@
           machineModule = rpi5X86SystemModule;
         };
         rpi5-x86-nix-settings = rpi5X86Test ./tests/nix-settings.nix {
-          extraModule = rpi5X86SystemModule;
+          machineModule = rpi5X86SystemModule;
           gcOptions = "--delete-old";
           gcDates = "Mon *-*-* 00:00:00";
         };
@@ -1241,15 +1244,21 @@
         # All four belong to the Pi: a 4 GB host cannot survive one monolithic `nix build`
         # of a large plan, and its SD cannot survive a GC racing that build. Twins of the
         # aarch64 entries of the same name -- this is the KVM preview, that is the deciding
-        # run. Three build their own minimal node rather than taking a host module; the disk
-        # guard takes one, because the filesystem under its `df` is part of its subject.
-        rpi5-x86-auto-upgrade-prebuild = rpi5X86Test ./tests/auto-upgrade-prebuild.nix { };
+        # run. All four boot the deployed config.
+        rpi5-x86-auto-upgrade-prebuild = rpi5X86Test ./tests/auto-upgrade-prebuild.nix {
+          machineModule = rpi5X86SystemModule;
+          flakeRef = "/etc/nixos#rpi5";
+        };
         rpi5-x86-auto-upgrade-disk-guard = rpi5X86Test ./tests/auto-upgrade-disk-guard.nix {
           nodeModule = rpi5X86SystemModule;
           flakeRef = "/etc/nixos#rpi5";
         };
-        rpi5-x86-nix-gc-upgrade-exclusion = rpi5X86Test ./tests/nix-gc-upgrade-exclusion.nix { };
-        rpi5-x86-nix-gc-boot-trigger = rpi5X86Test ./tests/nix-gc-boot-trigger.nix { };
+        rpi5-x86-nix-gc-upgrade-exclusion = rpi5X86Test ./tests/nix-gc-upgrade-exclusion.nix {
+          machineModule = rpi5X86SystemModule;
+        };
+        rpi5-x86-nix-gc-boot-trigger = rpi5X86Test ./tests/nix-gc-boot-trigger.nix {
+          machineModule = rpi5X86SystemModule;
+        };
         rpi5-x86-nix-build-dir-cleanup = rpi5X86Test ./tests/nix-build-dir-cleanup.nix {
           machineModule = rpi5X86SystemModule;
         };
@@ -1438,11 +1447,6 @@
       monitoringIrohSshTest = import ./tests/monitoring/iroh-ssh.nix {
         inherit nixpkgs pkgs stateVersion irohPipeModule;
       };
-      nixSettingsTest = import ./tests/nix-settings.nix {
-        inherit nixpkgs pkgs stateVersion;
-        gcOptions = "--delete-older-than 14d";
-        gcDates = "Mon *-*-* 00:00:00";
-      };
       autoUpgradeMockedServiceTest = import ./tests/auto-upgrade-mocked-service.nix {
         autoUpgradeModule = ./modules/auto-upgrade.nix;
         flakeRef = "/etc/nixos#laptop";
@@ -1455,20 +1459,6 @@
           common.irohSsh.enable = false;
         };
         inherit nixpkgs pkgs stateVersion;
-      };
-      # spec/features/system.md: the shared values, asserted on the base modules
-      # that declare them (the -anya variant covers the real host config).
-      systemTest = import ./tests/system.nix {
-        inherit nixpkgs pkgs stateVersion;
-        machineModule = {
-          imports = [
-            ./modules/laptop-base.nix
-            ./modules/io-scheduler.nix
-            ./modules/nix-settings.nix
-          ];
-        };
-        dirtyBytes = 268435456;            # 256 MiB
-        dirtyBackgroundBytes = 67108864;   #  64 MiB
       };
       # The node for connectivity-fallback-timing. No real image exists for x86 (the deployed
       # system is aarch64-only), so it runs on this minimal module+firewall node. The firewall
@@ -1692,7 +1682,7 @@
       };
       anyaFeherLaptopNixSettingsTest = import ./tests/nix-settings.nix {
         inherit nixpkgs pkgs stateVersion;
-        extraModule = anyaFeherLaptopSystemModule;
+        machineModule = anyaFeherLaptopSystemModule;
         gcOptions = "--delete-older-than 14d";
         gcDates = "Mon *-*-* 00:00:00";
       };
@@ -1950,16 +1940,17 @@
         monitoring-nix-gc-driver-interactive = monitoringNixGcTest.driverInteractive;
         monitoring-iroh-ssh-driver = monitoringIrohSshTest.driver;
         monitoring-iroh-ssh-driver-interactive = monitoringIrohSshTest.driverInteractive;
-        nix-settings-driver = nixSettingsTest.driver;
-        nix-settings-driver-interactive = nixSettingsTest.driverInteractive;
+        # Both run on a real host config (AGENTS.md), so their drivers are the laptop variants'.
+        nix-settings-driver = anyaFeherLaptopNixSettingsTest.driver;
+        nix-settings-driver-interactive = anyaFeherLaptopNixSettingsTest.driverInteractive;
         qemu-vm = qemuVm;
         anya-feher-laptop-vm = anyaFeherLaptopQemuVm;
         plasma-firefox-driver = plasmaFirefoxTest.driver;
         plasma-firefox-driver-interactive = plasmaFirefoxTest.driverInteractive;
         restic-driver = resticTest.driver;
         restic-driver-interactive = resticTest.driverInteractive;
-        system-driver = systemTest.driver;
-        system-driver-interactive = systemTest.driverInteractive;
+        system-driver = anyaFeherLaptopSystemTest.driver;
+        system-driver-interactive = anyaFeherLaptopSystemTest.driverInteractive;
       } // nixUtilsTestDrivers;
     };
 }
