@@ -32,8 +32,20 @@
 
 ### Continuous monitoring
 
-* queries `QMOD`, `QPIGS`, `QPIGS2`, `QPIWS`
 * collects every minute
+* queries `QMOD`, `QPIGS`, `QPIGS2`, `QPIWS`, `QPIGS`, `QMOD`, in this order
+* the measurement is populated from the first of each request type
+* mark the measurements as invalid if any of these happen:
+    * any `QMOD` is `P`
+    * any `QPIGS` is all zeroes
+    * any of the responses are NAK or CRC failure
+    * any of the requests timeout
+    * any of the requests produce an unparseable answer
+* if a measurement is invalid:
+    * write all responses to the log along with their timings (sent and received)
+    * don't make the service stop, continue with the next cycle when it happens
+        * except when none of the requests answered, in which case treat it as a normal error and let the normal restart rule apply
+    * don't publish a measurement for it
 
 ### Measurements
 
