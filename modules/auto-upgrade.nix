@@ -132,7 +132,7 @@ let
 
         # Runs beside a build and kills it if the floor is crossed. Killing the `nix build` is
         # what stops the work: the upgrade runs as root, so nix builds in-process and the
-        # builder is that process's child, not this script's (tests/auto-upgrade-prebuild.nix
+        # builder is that process's child, not this script's (tests/auto-upgrade-disk-guard.nix
         # pins the cgroup it runs in), and nix takes its builders down with it when
         # terminated. SIGTERM rather than
         # SIGKILL deliberately -- nix cleans up its build directory on a graceful shutdown

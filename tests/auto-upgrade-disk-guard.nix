@@ -114,12 +114,13 @@ let
             dep = small;
             args = [ "-c" "${midBuild}" ];
           };
+          # Also records, on a second line, the cgroup its builder ran in.
           top = derivation {
             name = "guard-top";
             system = "${system}";
             builder = "${builder}";
             dep = mid;
-            args = [ "-c" "echo top $dep > $out" ];
+            args = [ "-c" "echo top $dep > $out; read -r cg < /proc/self/cgroup; echo \"$cg\" >> $out" ];
           };
         in {
           nixosConfigurations."${flakeAttr}".config.system.build.toplevel = top;
@@ -394,6 +395,19 @@ nixpkgs.lib.nixos.runTest {
         log = upgrade_log()
         assert "all 3 derivations built" in log, log
         assert built_names() == ["guard-small", "guard-mid", "guard-top"], built_names()
+
+    with subtest("the upgrade's builds run in the nix slice, inside the upgrade's own unit"):
+        # spec/features/system/system.md, "Nix CPU and IO scheduling", on the deployed config.
+        # The upgrade runs as root, and a root nix client builds in-process rather than through
+        # nix-daemon, so the builders are children of the loop's `nix build` and share
+        # nixos-upgrade.service's cgroup. That is why modules/nix-settings.nix puts the unit
+        # itself in the slice: placing nix-daemon there alone would not cover the nightly.
+        out = machine.succeed(
+            "nix eval --raw "
+            "'/etc/nixos#nixosConfigurations.\"${flakeAttr}\".config.system.build.toplevel.outPath'"
+        ).strip()
+        got = machine.succeed(f"tail -n 1 {out}").strip()
+        assert got == "0::/nix.slice/nixos-upgrade.service", f"the build ran in {got!r}"
 
     with subtest("a build that would exhaust the disk is killed before ENOSPC"):
         # Printed rather than asserted: if this subtest ever fails confusingly, the first

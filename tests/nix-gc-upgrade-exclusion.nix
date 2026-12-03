@@ -1,4 +1,4 @@
-{ nixpkgs, pkgs, stateVersion, globalTimeout ? 900 }:
+{ nixpkgs, pkgs, stateVersion, machineModule, globalTimeout ? 900 }:
 
 # spec/features/gc.md: "it does not run if the nixos-upgrade script is running", and
 # spec/features/auto-upgrade.md: the upgrade "run[s] the nix-gc first".
@@ -23,6 +23,11 @@
 # The first failure is invisible in Result/ActiveState -- the guard's own log line is what
 # distinguishes a skip from a run -- and the second is invisible in both, since the marker
 # is the only thing that records a collection.
+#
+# The node is the deployed host configuration (machineModule), so the guard, the upgrade's
+# Wants=/After= on nix-gc and the monitoring marker are the ones the host runs. What is
+# replaced is only what a test has to control: the GC's sweep, the prebuild's duration, and
+# the rebuild itself.
 let
   fakeNixosRebuild = pkgs.writeShellScriptBin "nixos-rebuild" ''
     echo "fake nixos-rebuild: $*"
@@ -34,28 +39,26 @@ nixpkgs.lib.nixos.runTest {
   inherit globalTimeout;
 
   nodes.machine = { lib, config, ... }: {
-    imports = [
-      ../modules/monitoring.nix
-      ../modules/restic.nix
-      ../modules/nix-settings.nix
-      ../modules/auto-upgrade.nix
-    ];
+    imports = [ machineModule ];
 
     networking.hostName = "nix-gc-upgrade-exclusion";
 
-    common.autoUpgrade = {
-      enable = true;
-      flake = "/etc/nixos#testhost";
-      # Off: a test node's writable store is a RAM-backed tmpfs of a few hundred MB, below
-      # the deployed 1 GiB floor, so the guard would terminate the upgrade before it could
-      # sit in `activating` long enough for the GC exclusion under test to be observed.
-      minFreeBytes = 0;
-    };
+    # Off: a test node's writable store is a RAM-backed tmpfs of a few hundred MB, below the
+    # deployed 1 GiB floor, so the guard would terminate the upgrade before it could sit in
+    # `activating` long enough for the GC exclusion under test to be observed.
+    common.autoUpgrade.minFreeBytes = 0;
+
+    # The upgrades here succeed through the mocked rebuild, which never updates the system
+    # profile, so a host that reboots on change would compare against /run/booted-system and
+    # schedule a reboot mid-test. Both reboot paths off.
+    common.autoUpgrade.rebootOnChange = lib.mkForce false;
+    system.autoUpgrade.allowReboot = lib.mkForce false;
 
     # The guest sees the host's whole /nix/store over 9p, so an unbounded collection sweeps
     # the developer's entire store (minutes, host-size-dependent -> flaky). This test only
-    # needs GC runs to be distinguishable from skipped ones, so cap the sweep.
-    common.nixSettings.gcOptions = "--max-freed 1";
+    # needs GC runs to be distinguishable from skipped ones, so cap the sweep. mkForce because
+    # the host sets its own retention here.
+    common.nixSettings.gcOptions = lib.mkForce "--max-freed 1";
 
     # Same collection as nixpkgs would run, plus an on-demand failure so the test can prove
     # a broken GC does not stop the upgrade. Keeps the real ExecCondition and ExecStartPost
@@ -78,17 +81,6 @@ nixpkgs.lib.nixos.runTest {
       ${pkgs.coreutils}/bin/sleep "$secs"
     '';
     system.build.nixos-rebuild = lib.mkForce fakeNixosRebuild;
-
-    common.monitoring = {
-      enable = true;
-      report.enable = false;
-      smart.enable = false;
-      restic.enable = false;
-      diskSpace.enable = false;
-      generations.enable = false;
-      autoUpgrade.enable = false;
-      nixGc.enable = true;
-    };
 
     system.stateVersion = stateVersion;
   };

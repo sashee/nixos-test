@@ -1,12 +1,13 @@
-{ nixpkgs, pkgs, stateVersion, globalTimeout ? 900 }:
+{ nixpkgs, pkgs, stateVersion, machineModule, flakeRef, globalTimeout ? 900 }:
 
 # Covers the prebuild phase of modules/auto-upgrade.nix: instantiate once, then build every
 # outstanding derivation in its own `nix` process, in dependency order, with all outputs.
 #
-# Exercised against a hand-made flake rather than a real NixOS closure. The point under test
-# is the loop, and a fake `nixosConfigurations.testhost.config.system.build.toplevel` built
-# from raw `derivation` calls evaluates instantly and needs no nixpkgs in the guest -- a real
-# system closure would make this test about kernel compiles instead.
+# The node is the deployed host configuration (machineModule): the unit, its nix settings and
+# its environment are the host's own. Only the flake it upgrades is fake. The point under
+# test is the loop, and a fake `nixosConfigurations.<host>.config.system.build.toplevel`
+# built from raw `derivation` calls evaluates instantly and needs no nixpkgs in the guest --
+# a real system closure would make this test about kernel compiles instead.
 #
 # Run through the actual unit, not by invoking the script by hand: `nix flake update
 # --commit-lock-file` shells out to git, which needs the GIT_AUTHOR_*/GIT_COMMITTER_*
@@ -15,6 +16,12 @@
 let
   system = pkgs.stdenv.hostPlatform.system;
   builder = "${pkgs.bash}/bin/bash";
+
+  # The attribute the fake flake has to expose, taken from the same ref the deployed config
+  # points `nixos-rebuild` at -- the prebuild instantiates
+  # `<root>#nixosConfigurations."<attr>"`, so a flake built under any other name would make
+  # every run here fail at eval instead of exercising the loop.
+  flakeAttr = builtins.elemAt (nixpkgs.lib.splitString "#" flakeRef) 1;
 
   # Raw derivations get no PATH, so the builders use only bash builtins (echo) and absolute
   # store paths. Dependencies are declared by putting a derivation in an env var -- `dep`
@@ -25,15 +32,14 @@ let
       outputs = { self, common }:
         let
           # Writes the builder's NIX_BUILD_CORES, which is what makes the loop's `--cores 1`
-          # observable from the test, and on a second line the cgroup the builder ran in.
-          # Chained ahead of leaf rather than left as a second root so the build order below
-          # stays a total order -- two independent derivations would make the expected order
-          # depend on a topo-sort tie-break.
+          # observable from the test. Chained ahead of leaf rather than left as a second
+          # root so the build order below stays a total order -- two independent
+          # derivations would make the expected order depend on a topo-sort tie-break.
           cores = derivation {
             name = "obo-cores";
             system = "${system}";
             builder = "${builder}";
-            args = [ "-c" "echo $NIX_BUILD_CORES > $out; read -r cg < /proc/self/cgroup; echo \"$cg\" >> $out" ];
+            args = [ "-c" "echo $NIX_BUILD_CORES > $out" ];
           };
           leaf = derivation {
             name = "obo-leaf";
@@ -58,7 +64,7 @@ let
             args = [ "-c" "echo top $dep > $out" ];
           };
         in {
-          nixosConfigurations.testhost.config.system.build.toplevel = top;
+          nixosConfigurations."${flakeAttr}".config.system.build.toplevel = top;
         };
     }
   '';
@@ -76,22 +82,29 @@ nixpkgs.lib.nixos.runTest {
   inherit globalTimeout;
 
   nodes.machine = { lib, ... }: {
-    imports = [
-      ../modules/nix-settings.nix
-      ../modules/auto-upgrade.nix
-    ];
+    imports = [ machineModule ];
 
+    # Normal priority, to break a tie: host configs and the test framework's network.nix both
+    # define hostName with mkDefault, and two mkDefaults of differing values conflict.
     networking.hostName = "auto-upgrade-prebuild";
 
     common.autoUpgrade = {
-      enable = true;
-      flake = "/etc/nixos#testhost";
+      # Same value the host sets, passed in from the same place the sibling upgrade checks
+      # take it. Plain, not mkForce: str merges equal definitions and rejects differing ones,
+      # so this fails loudly at eval if the two ever drift -- and the fake flake is named from
+      # it, so drift would otherwise show up as an eval error inside the guest.
+      flake = flakeRef;
       # Off: this node's writable store is a RAM-backed tmpfs of ~500 MB, so the deployed
       # 1 GiB floor is already crossed before the first derivation and the guard would
       # terminate every run here. tests/auto-upgrade-disk-guard.nix owns that behaviour,
       # on a node given a real disk to fill.
       minFreeBytes = 0;
+      # The upgrades here succeed through the mocked rebuild, which never updates the system
+      # profile, so a host that reboots on change would compare against /run/booted-system
+      # and schedule a reboot mid-test. Both reboot paths off.
+      rebootOnChange = lib.mkForce false;
     };
+    system.autoUpgrade.allowReboot = lib.mkForce false;
 
     # The upgrade drags a GC in ahead of itself. Make it a complete no-op here, not merely
     # a capped sweep: nothing roots the derivations this test builds, so a GC that actually
@@ -137,7 +150,7 @@ nixpkgs.lib.nixos.runTest {
     machine.wait_for_unit("multi-user.target")
     machine.succeed("systemctl stop nixos-upgrade.timer nix-gc.timer")
 
-    toplevel_attr = '/etc/nixos#nixosConfigurations."testhost".config.system.build.toplevel'
+    toplevel_attr = '/etc/nixos#nixosConfigurations."${flakeAttr}".config.system.build.toplevel'
 
     def install_flake(path):
         machine.succeed(
@@ -184,15 +197,6 @@ nixpkgs.lib.nixos.runTest {
             if "auto-upgrade: [" in line and "] " in line
         ]
 
-    def obo_cores_output():
-        """obo-cores' output lines: its NIX_BUILD_CORES, then its builder's cgroup."""
-        return machine.succeed(f"""
-          set -eu
-          drv=$(nix eval --raw '{toplevel_attr}.drvPath')
-          d=$(nix-store --query --requisites "$drv" | grep -F obo-cores.drv)
-          cat "$(nix-store --query --outputs "$d")"
-        """).strip().splitlines()
-
     install_flake("${flakeGood}")
 
     with subtest("every outstanding derivation is built, one per nix process"):
@@ -229,17 +233,13 @@ nixpkgs.lib.nixos.runTest {
         # as NIX_BUILD_CORES, and obo-cores writes it out. This is the flag that actually
         # bounds a build -- nixpkgs' cargo hook passes NIX_BUILD_CORES as `-j`, which is
         # what put two 1.1 GiB rustc processes in the same OOM.
-        got = obo_cores_output()[0]
+        got = machine.succeed(f"""
+          set -eu
+          drv=$(nix eval --raw '{toplevel_attr}.drvPath')
+          d=$(nix-store --query --requisites "$drv" | grep -F obo-cores.drv)
+          cat "$(nix-store --query --outputs "$d")"
+        """).strip()
         assert got == "1", f"builds ran with NIX_BUILD_CORES={got!r}, want '1'"
-
-    with subtest("the builds run in the nix slice, inside the upgrade's own unit"):
-        # spec/features/system/system.md, "Nix CPU and IO scheduling". The upgrade runs as
-        # root, and a root nix client builds in-process rather than through nix-daemon, so
-        # the builders are children of the loop's `nix build` and share
-        # nixos-upgrade.service's cgroup. That is why modules/nix-settings.nix puts the unit
-        # itself in the slice: placing nix-daemon there alone would not cover the nightly.
-        got = obo_cores_output()[1]
-        assert got == "0::/nix.slice/nixos-upgrade.service", f"the build ran in {got!r}"
 
     with subtest("the build loop caps concurrent jobs at one"):
         # A text assertion, unlike the cores check above, because it cannot be made

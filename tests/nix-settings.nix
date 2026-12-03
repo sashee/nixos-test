@@ -1,4 +1,7 @@
-{ nixpkgs, pkgs, stateVersion, extraModule ? { }, gcOptions, gcDates }:
+{ nixpkgs, pkgs, stateVersion, machineModule, gcOptions, gcDates }:
+
+# machineModule is a real host configuration: it brings modules/nix-settings.nix with it, so
+# what is asserted here is that module as the host composes it.
 
 let
   # A derivation that records the cgroup its builder runs in. /bin/sh rather than a store
@@ -22,7 +25,7 @@ nixpkgs.lib.nixos.runTest {
   globalTimeout = 1800;
 
   nodes.machine = {
-    imports = [ ../modules/nix-settings.nix extraModule ];
+    imports = [ machineModule ];
     networking.hostName = "nix-settings";
 
     system.stateVersion = stateVersion;
@@ -110,7 +113,9 @@ nixpkgs.lib.nixos.runTest {
         # spec/features/system/system.md, "Nix CPU and IO scheduling". Top level, beside
         # system.slice and user.slice, because a weight only competes with its siblings.
         assert machine.succeed("systemctl show nix.slice -p Slice --value").strip() == "-.slice"
-        for unit in ["nix-daemon.service", "nix-gc.service"]:
+        # nixos-upgrade's builds landing there is checked behaviourally, from inside a build,
+        # in tests/auto-upgrade-disk-guard.nix; this pins the placement on every host.
+        for unit in ["nix-daemon.service", "nix-gc.service", "nixos-upgrade.service"]:
             got = machine.succeed(f"systemctl show {unit} -p Slice --value").strip()
             assert got == "nix.slice", f"{unit} runs in {got!r}"
 
