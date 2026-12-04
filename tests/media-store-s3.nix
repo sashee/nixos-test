@@ -44,6 +44,21 @@ let
 
   # What a read is signed for: the bucket's virtual-host name at the endpoint.
   bucketHost = "${bucket}.localhost:9000";
+
+  # The test's own S3 client, for looking into the bucket: `rclone --config <this> ls s3:media`.
+  # Path-style, unlike the backend, so it needs no name of its own.
+  rcloneConfig = pkgs.writeText "rclone.conf" ''
+    [s3]
+    type = s3
+    provider = Other
+    endpoint = https://localhost:9000
+    region = garage
+    force_path_style = true
+    access_key_id = ${keyId}
+    secret_access_key = ${secret}
+    # The key may not create buckets, and doesn't need to: the test creates it with Garage's CLI.
+    no_check_bucket = true
+  '';
 in
 nixpkgs.lib.nixos.runTest {
   name = "media-store-s3";
@@ -60,32 +75,28 @@ nixpkgs.lib.nixos.runTest {
     # the reserve's subtest relies on: the size is set, not a default.
     virtualisation.diskSize = 2048;
     security.pki.certificateFiles = [ certs.caFile ];
-    environment.systemPackages = [ pkgs.minio-client pkgs.curl ];
+    # Not minio-client: abandoned upstream, and marked insecure from nixpkgs 26.11 on.
+    environment.systemPackages = [ pkgs.rclone pkgs.curl ];
     networking.hosts."127.0.0.1" = [ "${bucket}.localhost" "reads.localhost" ];
 
     services.garage = {
       enable = true;
-      package = pkgs.garage;
+      # Not `pkgs.garage`: that is still 1.x, which is end-of-life and marked insecure from 26.11
+      # on, so the test would stop evaluating.
+      package = pkgs.garage_2;
       settings = {
+        replication_factor = 1;
+        consistency_mode = "consistent";
         rpc_bind_addr = "127.0.0.1:3901";
         rpc_public_addr = "127.0.0.1:3901";
         rpc_secret = "5c1915fa04d0b6739675c61bf5907eb0fe3d9c69850c83820f51b4d25d13868c";
         s3_api = {
           s3_region = "garage";
           api_bind_addr = "[::1]:3900";
-          # <bucket>.localhost names a bucket; plain localhost stays path-style, for mc.
+          # <bucket>.localhost names a bucket; plain localhost stays path-style, for rclone.
           root_domain = ".localhost";
         };
-      }
-      // (
-        if lib.versionAtLeast pkgs.garage.version "2" then
-          {
-            replication_factor = 1;
-            consistency_mode = "consistent";
-          }
-        else
-          { replication_mode = "none"; }
-      );
+      };
     };
 
     services.nginx = {
@@ -173,7 +184,8 @@ nixpkgs.lib.nixos.runTest {
 
 
     def objects():
-        return machine.succeed("mc ls --recursive s3/${bucket}")
+        """The bucket's objects, one per line: size, then key."""
+        return machine.succeed("rclone --config ${rcloneConfig} ls s3:${bucket}")
 
 
     wait_until_serving()
@@ -195,7 +207,6 @@ nixpkgs.lib.nixos.runTest {
         machine.succeed("garage bucket create ${bucket}")
         machine.succeed("garage bucket allow --read --write ${bucket} --key media-store")
         machine.wait_for_unit("nginx.service")
-        machine.succeed("mc alias set s3 https://localhost:9000 ${keyId} ${secret} --api S3v4")
 
     with subtest("the operator's credential replaces the placeholder"):
         # As hosts/rpi5 tells the operator: the backend's name as --name=, then a restart.
