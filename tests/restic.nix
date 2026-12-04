@@ -279,9 +279,12 @@ nixpkgs.lib.nixos.runTest {
 
     services.garage = {
       enable = true;
-      package = pkgs.garage_1;
+      # Not garage_1: end-of-life, and marked insecure from nixpkgs 26.11 on, so the test would
+      # stop evaluating.
+      package = pkgs.garage_2;
       settings = {
-        replication_mode = "none";
+        replication_factor = 1;
+        consistency_mode = "consistent";
         rpc_bind_addr = "[::]:3901";
         rpc_public_addr = "[::1]:3901";
         rpc_secret = "5c1915fa04d0b6739675c61bf5907eb0fe3d9c69850c83820f51b4d25d13868c";
@@ -419,29 +422,16 @@ nixpkgs.lib.nixos.runTest {
     backend.wait_for_open_port(8002)
     backend.wait_for_open_port(3900)
 
-    def garage_node_id():
-        return backend.succeed("garage node id").split("@")[0]
-
-    def garage_layout_version():
-        output = backend.succeed("garage layout show")
-        for line in output.splitlines():
-            if line.startswith("Current cluster layout version:"):
-                return int(line.rsplit(" ", 1)[1]) + 1
-        raise Exception("could not determine Garage layout version")
-
-    backend.succeed(f"garage layout assign -z qemutest -c 1G {garage_node_id()}")
-    backend.succeed(f"garage layout apply --version {garage_layout_version()}")
+    # A fresh one-node cluster, so the first layout is version 1. The key is imported rather than
+    # created, so nothing here parses Garage's human-readable output, which changes between
+    # majors. Its format: GK and 24 hex digits, and 64 hex digits.
+    s3_key_id = "GK0123456789abcdef01234567"
+    s3_secret_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    garage_node_id = backend.succeed("garage node id -q").strip().split("@")[0]
+    backend.succeed(f"garage layout assign -z qemutest -c 1G {garage_node_id}")
+    backend.succeed("garage layout apply --version 1")
     backend.succeed("garage bucket create restic-s3")
-    s3_key_output = backend.succeed("garage key create restic-s3")
-    s3_key_id = None
-    s3_secret_key = None
-    for line in s3_key_output.splitlines():
-        if line.strip().startswith("Key ID:"):
-            s3_key_id = line.split(":", 1)[1].strip()
-        if line.strip().startswith("Secret key:"):
-            s3_secret_key = line.split(":", 1)[1].strip()
-    if s3_key_id is None or s3_secret_key is None:
-        raise Exception(f"could not parse Garage key output: {s3_key_output}")
+    backend.succeed(f"garage key import --yes -n restic-s3 {s3_key_id} {s3_secret_key}")
     backend.succeed("garage bucket allow --read --write restic-s3 --key restic-s3")
 
     # The store paths of a unit's ExecStart commands, in order.

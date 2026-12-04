@@ -76,7 +76,7 @@ nixpkgs.lib.nixos.runTest {
 
     machine.succeed("su - ${user} -c 'firefox --headless --screenshot /tmp/firefox-page.png http://127.0.0.1:8000/firefox.html >/tmp/firefox.log 2>&1'")
     machine.succeed("test -s /tmp/firefox-page.png")
-    machine.copy_from_vm("/tmp/firefox-page.png")
+    machine.copy_from_machine("/tmp/firefox-page.png")
 
     machine.succeed("rm -rf /tmp/lo-real-profile /tmp/lo-wrapped-profile /tmp/lo-real-out /tmp/lo-wrapped-out")
     machine.succeed("mkdir -p /tmp/lo-real-out /tmp/lo-wrapped-out")
