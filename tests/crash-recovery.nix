@@ -180,8 +180,12 @@ nixpkgs.lib.nixos.runTest {
         # Reaching multi-user.target above is the assertion. These check that the boot got there
         # past the failure rather than around it.
         machine.fail("mountpoint -q /missing")
-        journal = machine.succeed("journalctl -b -u local-fs.target -o cat")
-        assert re.search(r"Dependency failed for .*Local File Systems", journal), journal
+        # By the message, not `-u local-fs.target`: PID 1 tags the line with its unit only when
+        # it logs straight to journald. journald restarts at switch-root, and on a slow (TCG)
+        # boot the device's 5s timeout can come first. PID 1 then logs to the kernel log, which
+        # journald imports without the unit (_TRANSPORT=kernel; failed on the aarch64 runner).
+        journal = machine.succeed("journalctl -b -o cat 'MESSAGE=Dependency failed for Local File Systems.'")
+        assert journal.strip() == "Dependency failed for Local File Systems.", journal
         load = machine.succeed("systemctl show -p LoadState --value emergency.target").strip()
         assert load == "not-found", load
 
