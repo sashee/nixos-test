@@ -45,7 +45,7 @@
         * file `firmware-2712/default/pieeprom-2026-12-02.bin`
     * timestamp is `1796169600`
         * needs to be bumped otherwise it won't be applied by the firmware
-* config:
+* config (everyting goes into the `[all]` section, in the order that appears here):
     * bootloader log on UART
         * BOOT_UART=1
     * only SD
@@ -66,7 +66,7 @@
 
 #### config.txt
 
-* everything goes into the `[all]` section
+* everything goes into the `[all]` section in the order it appears here
 * u-boot booting
     * arm_64bit=1
     * kernel=u-boot.bin
@@ -128,17 +128,37 @@
 
 ### ext4
 
-* 2 simlinks, both point to the current generation by default:
+* 2 symlinks, both point to the current generation by default:
     * /boot/normal
     * /boot/fallback
 * both are nix GC roots
 * both write the `extlinux.conf` file for u-boot
 * system generations: gc keeps 1
+    * since there is no boot menu and the normal/fallback generations are GC roots, this does not make much difference
+
+### U-boot env access
+
+* all fw_printenv and fw_setenv calls will need to get this config via their `-c` arguments:
+
+```
+/dev/disk/by-path/platform-1000fff000.mmc  0x800000   0x4000
+/dev/disk/by-path/platform-1000fff000.mmc  0x1800000  0x4000
+```
+
+* the size and the offsets must match the u-boot settings
+* the `by-path/platform-1000fff000.mmc` is the SD controller on the rpi5
+
+* before any fw_setenv call the env files need to be validated:
+    * `fw_printenv -n upgrade_available`
+    * `fw_printenv -n bootcount`
+    * if any of these fail then the fw_setenv must not be called
 
 ### Update process
 
+* checks fw_printenv: upgrade_available
+    * if it equals 1 then skip the upgrade
 * build the new generation
-* arm u-boot
+* arm u-boot (atomically the two settings)
     * upgrade_available=1
     * bootcount=0
 * point /boot/normal to the new generation
@@ -146,7 +166,7 @@
 #### Detect failure
 
 * only when running the fallback
-    * booted == /boot/fallback && /boot/fallback != /boot/normal && fw_printenv: bootcount > bootlimit
+    * booted == /boot/fallback && /boot/fallback != /boot/normal && fw_printenv: upgrade_available == 1 && bootcount > 0
 * make /boot/normal = /boot/fallback
 
 #### Bless
@@ -158,13 +178,14 @@
     * iroh-ssh tunnel is up and reachable
     * clock is synced
 * if healthy
-    * make /boot/fallback = /boot/normal
+    * make /boot/fallback = booted
     * disarm the reboot timer
 
 #### Disarm U-boot eventually
 
+* runs 15 minutes after boot and every hour after that
 * if:
-    * /boot/normal = /boot/fallback and fw_printenv: upgrade_available
+    * /boot/normal = /boot/fallback and fw_printenv: upgrade_available == 1 && bootcount > 0
 * then disarm u-boot
     * upgrade_available=0
 
@@ -173,3 +194,26 @@
 * kernel includes the device tree
 * kernel and systemd feed the watchdog
     * open_timeout = 60
+
+### Monitoring
+
+* depends on the [local collector](./monitoring/local-collector.md) and sends the measurements to it
+* collects every 60 minutes
+
+* resource attributes:
+    * service.name: "boot-trial-metrics"
+    * host.name: /proc/sys/kernel/hostname
+    * boot_id: /proc/sys/kernel/random/boot_id
+* scope attributes:
+    * name: "boot-trial-metrics"
+* measurements are in the `system` namespace: `system.boot_trial`
+
+#### boot_trial
+
+* body:
+    * fw_readable: both `fw_printenv -n upgrade_available` and `fw_printenv -n bootcount` succeed
+    * upgrade_available: integer, only when fw_readable
+    * bootcount: integer, only when fw_readable
+    * booted_system: /run/booted-system, fully resolved
+    * booted_is_normal: bool, booted_system == /boot/normal (fully resolved)
+    * booted_is_fallback: bool, booted_system == /boot/fallback (fully resolved)
