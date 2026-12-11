@@ -120,8 +120,9 @@ usage: system-metrics [options]
                             default -- the list is owned by the NixOS module so there is only
                             one copy of it
   --cpu-sample-seconds N    seconds between the two /proc/stat samples (default: 1)
-  --sysfs-root PATH         root of sysfs, for the zram sweep, the block devices and the
-                            filesystems' lifetime writes (default: /sys)
+  --sysfs-root PATH         root of sysfs, for the zram sweep, the block devices, the
+                            filesystems' lifetime writes and error counters, and the
+                            kernel's oops/warn/lockup counters (default: /sys)
   --hwmon-root PATH         hwmon class directory (default: <sysfs-root>/class/hwmon)
   --profiles-dir PATH       nix profiles directory (default: /nix/var/nix/profiles)
   --flake-lock PATH         deployed flake.lock; without it the common_* fields are null
@@ -289,6 +290,11 @@ fn read_trimmed(path: impl AsRef<Path>) -> Option<String> {
     read(path).map(|s| s.trim().to_owned())
 }
 
+/// One unsigned integer, the way sysfs and `/proc/sys` print every counter and bitmask read here.
+fn read_u64(path: impl AsRef<Path>) -> Option<u64> {
+    read_trimmed(path)?.parse().ok()
+}
+
 fn read_link(path: impl AsRef<Path>) -> Option<String> {
     fs::read_link(path).ok().map(|target| target.to_string_lossy().into_owned())
 }
@@ -386,7 +392,11 @@ fn memory_record(sysfs_root: &Path) -> Record {
 /// One record per distinct filesystem. Bind mounts and the NixOS read-only `/nix/store` remount
 /// report the same `f_fsid` as the filesystem they come from, so keeping only the first
 /// mountpoint per fsid stops one disk being counted several times over.
-fn filesystem_records(exclude_fstypes: &[String], sysfs_root: &Path) -> Vec<Record> {
+fn filesystem_records(
+    exclude_fstypes: &[String],
+    sysfs_root: &Path,
+    now_unix_micros: Option<u64>,
+) -> Vec<Record> {
     let Some(mounts) = read("/proc/mounts") else {
         return Vec::new();
     };
@@ -409,6 +419,11 @@ fn filesystem_records(exclude_fstypes: &[String], sysfs_root: &Path) -> Vec<Reco
         }
         seen_fsids.push(usage.fsid);
 
+        let counters = filesystem_counters(
+            filesystem_sysfs_dir(sysfs_root, &mount).as_deref(),
+            &mount.fstype,
+            now_unix_micros,
+        );
         records.push(
             Record::new("system.filesystem")
                 .with_attr("mountpoint", Value::str(&mount.mountpoint))
@@ -417,20 +432,23 @@ fn filesystem_records(exclude_fstypes: &[String], sysfs_root: &Path) -> Vec<Reco
                 .with_field("total_bytes", Value::Int(usage.total as i64))
                 .with_field("free_bytes", Value::Int(usage.free as i64))
                 .with_field("available_bytes", Value::Int(usage.available as i64))
-                .with_field("lifetime_written_bytes", lifetime_written_bytes(sysfs_root, &mount)),
+                .with_field("lifetime_written_bytes", counters.lifetime_written_bytes)
+                .with_field("errors_count", counters.errors_count)
+                .with_field("last_error_seconds_ago", counters.last_error_seconds_ago)
+                .with_field("warning_count", counters.warning_count),
         );
     }
     records
 }
 
-/// What the filesystem itself has counted as written to its block device since it was created,
-/// kept in the superblock and so carried across reboots. ext4 and f2fs only.
+/// The filesystem's own sysfs directory, `<sysfs>/fs/<fstype>/<dev>`. Only ext4 and f2fs keep
+/// one in this shape, so for anything else there is nothing to find.
 ///
 /// The block device is found through the mountpoint's `st_dev`, not the `/proc/mounts` source,
 /// which may be a `/dev/disk/by-*` link or a `/dev/mapper` name: this unit's `/dev` is private, so
 /// neither would resolve, while `/sys/dev/block/<major>:<minor>` names the device either way
 /// (`mmcblk0p2`, or `dm-0` under LUKS).
-fn lifetime_written_bytes(sysfs_root: &Path, mount: &collect::Mount) -> Option<Value> {
+fn filesystem_sysfs_dir(sysfs_root: &Path, mount: &collect::Mount) -> Option<PathBuf> {
     if !matches!(mount.fstype.as_str(), "ext4" | "f2fs") {
         return None;
     }
@@ -441,16 +459,44 @@ fn lifetime_written_bytes(sysfs_root: &Path, mount: &collect::Mount) -> Option<V
         rustix::fs::minor(dev)
     )))
     .ok()?;
-    let kib: u64 = read_trimmed(
-        sysfs_root
-            .join("fs")
-            .join(&mount.fstype)
-            .join(device.file_name()?)
-            .join("lifetime_write_kbytes"),
-    )?
-    .parse()
-    .ok()?;
-    Some(Value::Int(kib.saturating_mul(1024) as i64))
+    Some(sysfs_root.join("fs").join(&mount.fstype).join(device.file_name()?))
+}
+
+/// What a filesystem counts about itself, beyond what statvfs can say.
+struct FsCounters {
+    lifetime_written_bytes: Option<Value>,
+    errors_count: Option<Value>,
+    last_error_seconds_ago: Option<Value>,
+    warning_count: Option<Value>,
+}
+
+/// Reads a filesystem's counters out of its sysfs directory, or nulls without one.
+///
+/// `lifetime_write_kbytes` is what the filesystem has written to its block device since it was
+/// created, kept in the superblock and so carried across reboots (ext4 and f2fs).
+///
+/// The error counters are ext4's alone, and they do not all live in the same place:
+/// `errors_count` and `last_error_time` are superblock fields, while `warning_count` is in memory
+/// and starts again from 0 at every mount. Any error also marks the filesystem for a full e2fsck,
+/// and that check clears the superblock's error fields -- so in practice all three reset across the
+/// reboot after an error. They are reported as read; reading them as deltas is the consumer's job.
+///
+/// `last_error_time` is wall-clock seconds, and 0 means no error has been recorded, which is a null
+/// rather than an age of 55 years.
+fn filesystem_counters(dir: Option<&Path>, fstype: &str, now_unix_micros: Option<u64>) -> FsCounters {
+    let number = |name: &str| dir.and_then(|dir| read_u64(dir.join(name)));
+    let ext4 = |name: &str| number(name).filter(|_| fstype == "ext4");
+    FsCounters {
+        lifetime_written_bytes: number("lifetime_write_kbytes")
+            .map(|kib| Value::Int(kib.saturating_mul(1024) as i64)),
+        errors_count: ext4("errors_count").map(|n| Value::Int(n as i64)),
+        last_error_seconds_ago: ext4("last_error_time")
+            .filter(|&seconds| seconds != 0)
+            .zip(now_unix_micros)
+            .and_then(|(seconds, now)| systemd::seconds_since(now, seconds.checked_mul(1_000_000)?))
+            .map(Value::Double),
+        warning_count: ext4("warning_count").map(|n| Value::Int(n as i64)),
+    }
 }
 
 /// Every hwmon chip's readable attributes, one record per attribute.
@@ -740,15 +786,49 @@ fn generation_record(profiles_dir: &Path) -> Record {
         .with_field("count", count.map(|c| Value::Int(c as i64)))
 }
 
-fn host_record(flake_lock: Option<&PathBuf>, input: &str) -> Record {
+/// The host's identity and the kernel's own health counters.
+///
+/// `monotonic_time_seconds` is the run's one reading of CLOCK_MONOTONIC, taken with the batch's
+/// timestamp, so a consumer can line records up against the monotonic timestamps systemd and the
+/// journal use. It is not `uptime_seconds` (CLOCK_BOOTTIME), which keeps counting through suspend.
+///
+/// The counters are reported raw, and two of them need care when read:
+/// * `hung_task_detect_count` goes up by one on every scan for as long as a task stays stuck, so
+///   it is a rate, not a count of incidents.
+/// * `tainted` is a bitmask whose healthy value is not 0 wherever out-of-tree or staging modules
+///   load (5121 on the Pi: zfs sets P and O, gpib sets C). An alert masks the bits it cares about.
+///
+/// The `psi_*` totals are null when PSI is off -- compiled out, or built default-disabled and
+/// booted without `psi=1`, which is how the Pi's kernel ships.
+fn host_record(
+    flake_lock: Option<&PathBuf>,
+    input: &str,
+    sysfs_root: &Path,
+    now_monotonic_micros: u64,
+) -> Record {
     let locked = flake_lock
         .and_then(read)
         .and_then(|text| collect::parse_flake_lock(&text, input));
+
+    let psi = |resource: &str| {
+        read(format!("/proc/pressure/{resource}"))
+            .as_deref()
+            .map(collect::parse_psi_totals)
+            .unwrap_or_default()
+    };
+    let (io, memory, cpu) = (psi("io"), psi("memory"), psi("cpu"));
+    let stall_seconds = |micros: Option<u64>| micros.map(|m| Value::Double(m as f64 / 1_000_000.0));
+    let number = |path: PathBuf| read_u64(path).map(|n| Value::Int(n as i64));
+    let kernel = sysfs_root.join("kernel");
 
     Record::new("system.host")
         .with_field(
             "uptime_seconds",
             read("/proc/uptime").as_deref().and_then(collect::parse_uptime_seconds).map(Value::Double),
+        )
+        .with_field(
+            "monotonic_time_seconds",
+            Value::Double(now_monotonic_micros as f64 / 1_000_000.0),
         )
         .with_field("kernel_release", read_trimmed("/proc/sys/kernel/osrelease").map(Value::Str))
         .with_field(
@@ -761,6 +841,21 @@ fn host_record(flake_lock: Option<&PathBuf>, input: &str) -> Record {
         )
         .with_field("common_last_modified", locked.as_ref().and_then(|l| l.last_modified).map(Value::Int))
         .with_field("common_ref", locked.as_ref().and_then(|l| l.reference.clone()).map(Value::Str))
+        .with_field("oops_count", number(kernel.join("oops_count")))
+        .with_field("warn_count", number(kernel.join("warn_count")))
+        .with_field(
+            "hung_task_detect_count",
+            number(PathBuf::from("/proc/sys/kernel/hung_task_detect_count")),
+        )
+        .with_field("psi_io_full_total_seconds", stall_seconds(io.full))
+        .with_field("psi_io_some_total_seconds", stall_seconds(io.some))
+        .with_field("psi_memory_full_total_seconds", stall_seconds(memory.full))
+        .with_field("psi_memory_some_total_seconds", stall_seconds(memory.some))
+        .with_field("psi_cpu_some_total_seconds", stall_seconds(cpu.some))
+        .with_field("tainted", number(PathBuf::from("/proc/sys/kernel/tainted")))
+        .with_field("softlockup_count", number(kernel.join("softlockup_count")))
+        .with_field("hardlockup_count", number(kernel.join("hardlockup_count")))
+        .with_field("rcu_stall_count", number(kernel.join("rcu_stall_count")))
 }
 
 /// Whether the iroh-ssh failsafe has opened port 22, and when it last did.
@@ -1017,7 +1112,8 @@ fn dns_provider_records(
         .collect()
 }
 
-/// One record per unit that logged at warning or worse in the window; none for a quiet host.
+/// One record per source that logged at warning or worse in the window -- a unit, the kernel, or
+/// "unattributed" (see `systemd::journal_source`); none for a quiet host.
 ///
 /// The window is `now - interval` rather than a journal cursor, because a cursor is state and
 /// this producer deliberately has none. A message landing exactly on the boundary may be counted
@@ -1031,7 +1127,7 @@ fn journal_records(journalctl: &Path, window: Duration) -> Vec<Record> {
             &since,
             "--priority=warning",
             "--output=json",
-            "--output-fields=PRIORITY,_SYSTEMD_UNIT,_TRANSPORT",
+            "--output-fields=PRIORITY,_SYSTEMD_UNIT,_TRANSPORT,SYSLOG_FACILITY",
             "--no-pager",
         ],
     ) else {
@@ -1100,7 +1196,11 @@ fn run(options: Options) -> Result<(), String> {
         records.push(memory_record(&options.sysfs_root));
     }
     if options.wants("system.filesystem") {
-        records.extend(filesystem_records(&options.exclude_fstypes, &options.sysfs_root));
+        records.extend(filesystem_records(
+            &options.exclude_fstypes,
+            &options.sysfs_root,
+            now_unix_micros,
+        ));
     }
     // Every host, SMART or not: the block counters need no tool and no capability, and SMART only
     // adds to the records of the drives it can talk to.
@@ -1111,7 +1211,12 @@ fn run(options: Options) -> Result<(), String> {
         records.push(generation_record(&options.profiles_dir));
     }
     if options.wants("system.host") {
-        records.push(host_record(options.flake_lock.as_ref(), &options.flake_input));
+        records.push(host_record(
+            options.flake_lock.as_ref(),
+            &options.flake_input,
+            &options.sysfs_root,
+            now_monotonic_micros,
+        ));
     }
     if let Some(marker) = &options.iroh_failsafe_marker {
         if options.wants("system.iroh_failsafe") {
@@ -1376,26 +1481,186 @@ mod tests {
         assert!(parse_args(args(&["--help"]).into_iter()).unwrap().is_none());
     }
 
-    /// A body key is never dropped: a consumer reading `system.host` gets the same six keys from
-    /// every host, whether or not this one has a flake.lock to read.
+    fn body_of(record: &Record) -> BTreeMap<&str, &Value> {
+        record.body.iter().map(|(key, value)| (key.as_str(), value)).collect()
+    }
+
+    /// A fresh directory under the build's temp dir, named per test so parallel tests never share.
+    fn fixture_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("system-metrics-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A body key is never dropped: a consumer reading `system.host` gets the same keys from every
+    /// host, whether or not this one has a flake.lock to read or a kernel that counts lockups.
     #[test]
     fn unreadable_sources_produce_null_fields_rather_than_shorter_records() {
-        let record = host_record(Some(&PathBuf::from("/nonexistent/flake.lock")), "common");
+        let record = host_record(
+            Some(&PathBuf::from("/nonexistent/flake.lock")),
+            "common",
+            Path::new("/nonexistent"),
+            0,
+        );
         let keys: Vec<&str> = record.body.iter().map(|(key, _)| key.as_str()).collect();
         assert_eq!(
             keys,
             vec![
                 "uptime_seconds",
+                "monotonic_time_seconds",
                 "kernel_release",
                 "nixos_version",
                 "common_commit_id",
                 "common_last_modified",
-                "common_ref"
+                "common_ref",
+                "oops_count",
+                "warn_count",
+                "hung_task_detect_count",
+                "psi_io_full_total_seconds",
+                "psi_io_some_total_seconds",
+                "psi_memory_full_total_seconds",
+                "psi_memory_some_total_seconds",
+                "psi_cpu_some_total_seconds",
+                "tainted",
+                "softlockup_count",
+                "hardlockup_count",
+                "rcu_stall_count",
             ]
         );
-        assert_eq!(record.body[3].1, Value::Null);
-        assert_eq!(record.body[4].1, Value::Null);
-        assert_eq!(record.body[5].1, Value::Null);
+        let body = body_of(&record);
+        for key in ["common_commit_id", "common_last_modified", "common_ref"] {
+            assert_eq!(body[key], &Value::Null, "{key}");
+        }
+        // Without a sysfs, every counter read from it is unknown rather than zero.
+        for key in ["oops_count", "warn_count", "softlockup_count", "hardlockup_count", "rcu_stall_count"] {
+            assert_eq!(body[key], &Value::Null, "{key}");
+        }
+    }
+
+    /// The `/sys/kernel` counters come from under `--sysfs-root`, like every other sysfs read, and
+    /// a kernel built without one of the detectors has no file for it: null, not 0.
+    #[test]
+    fn kernel_counters_are_read_from_the_sysfs_root() {
+        let root = fixture_dir("kernel-counters");
+        fs::create_dir_all(root.join("kernel")).unwrap();
+        for (name, value) in [("oops_count", "2\n"), ("warn_count", "17\n"), ("softlockup_count", "1\n"), ("rcu_stall_count", "0\n")] {
+            fs::write(root.join("kernel").join(name), value).unwrap();
+        }
+
+        let record = host_record(None, "common", &root, 5_250_000);
+        fs::remove_dir_all(&root).unwrap();
+
+        let body = body_of(&record);
+        assert_eq!(body["oops_count"], &Value::Int(2));
+        assert_eq!(body["warn_count"], &Value::Int(17));
+        assert_eq!(body["softlockup_count"], &Value::Int(1));
+        assert_eq!(body["rcu_stall_count"], &Value::Int(0));
+        assert_eq!(body["hardlockup_count"], &Value::Null);
+        // The run's monotonic reading, in seconds -- not a fresh read of some other clock.
+        assert_eq!(body["monotonic_time_seconds"], &Value::Double(5.25));
+    }
+
+    fn write_files(dir: &Path, files: &[(&str, &str)]) {
+        fs::create_dir_all(dir).unwrap();
+        for (name, value) in files {
+            fs::write(dir.join(name), value).unwrap();
+        }
+    }
+
+    /// The sysfs shape of an ext4 filesystem that has had errors: the superblock's count and time,
+    /// and the in-memory warning count.
+    #[test]
+    fn an_ext4_filesystem_reports_its_error_counters() {
+        let dir = fixture_dir("ext4-errors");
+        write_files(&dir, &[
+            ("lifetime_write_kbytes", "20289097008\n"),
+            ("errors_count", "3\n"),
+            ("last_error_time", "1786190000\n"),
+            ("warning_count", "7\n"),
+        ]);
+
+        let now = Some(1_786_190_100 * 1_000_000);
+        let counters = filesystem_counters(Some(&dir), "ext4", now);
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(counters.lifetime_written_bytes, Some(Value::Int(20289097008 * 1024)));
+        assert_eq!(counters.errors_count, Some(Value::Int(3)));
+        assert_eq!(counters.last_error_seconds_ago, Some(Value::Double(100.0)));
+        assert_eq!(counters.warning_count, Some(Value::Int(7)));
+    }
+
+    /// A healthy ext4: a `last_error_time` of 0 means "never", which is no age at all -- reading
+    /// it as a timestamp would report the error as 55 years old.
+    #[test]
+    fn an_ext4_filesystem_without_errors_has_no_error_age() {
+        let dir = fixture_dir("ext4-clean");
+        write_files(&dir, &[
+            ("lifetime_write_kbytes", "8\n"),
+            ("errors_count", "0\n"),
+            ("last_error_time", "0\n"),
+            ("warning_count", "0\n"),
+        ]);
+
+        let counters = filesystem_counters(Some(&dir), "ext4", Some(1_786_190_100 * 1_000_000));
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(counters.errors_count, Some(Value::Int(0)));
+        assert_eq!(counters.last_error_seconds_ago, None);
+        assert_eq!(counters.warning_count, Some(Value::Int(0)));
+    }
+
+    /// An error stamped after "now" is a clock that has not caught up yet (the Pi before its first
+    /// sync), and a negative age would be a lie; so is any age without a wall clock at all.
+    #[test]
+    fn an_error_age_needs_a_clock_that_is_past_the_error() {
+        let dir = fixture_dir("ext4-future");
+        write_files(&dir, &[("last_error_time", "1786190000\n")]);
+
+        let early = filesystem_counters(Some(&dir), "ext4", Some(1_000_000 * 1_000_000));
+        let unknown = filesystem_counters(Some(&dir), "ext4", None);
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(early.last_error_seconds_ago, None);
+        assert_eq!(unknown.last_error_seconds_ago, None);
+    }
+
+    /// The error counters are ext4's: f2fs reports its lifetime writes and nothing else, even if
+    /// a file of the same name were there, and a filesystem with no sysfs directory reports nulls.
+    #[test]
+    fn error_counters_are_ext4_only() {
+        let dir = fixture_dir("f2fs");
+        write_files(&dir, &[
+            ("lifetime_write_kbytes", "4\n"),
+            ("errors_count", "5\n"),
+            ("last_error_time", "1786190000\n"),
+            ("warning_count", "6\n"),
+        ]);
+
+        let f2fs = filesystem_counters(Some(&dir), "f2fs", Some(1_786_190_100 * 1_000_000));
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(f2fs.lifetime_written_bytes, Some(Value::Int(4096)));
+        assert_eq!(f2fs.errors_count, None);
+        assert_eq!(f2fs.last_error_seconds_ago, None);
+        assert_eq!(f2fs.warning_count, None);
+
+        let none = filesystem_counters(None, "ext4", Some(1));
+        assert_eq!(none.lifetime_written_bytes, None);
+        assert_eq!(none.errors_count, None);
+        assert_eq!(none.warning_count, None);
+    }
+
+    /// Filesystems the sysfs directory is not looked up for at all.
+    #[test]
+    fn only_ext4_and_f2fs_have_a_sysfs_directory_to_read() {
+        let mount = |fstype: &str| collect::Mount {
+            device: "/dev/vda".to_owned(),
+            mountpoint: "/".to_owned(),
+            fstype: fstype.to_owned(),
+        };
+        assert_eq!(filesystem_sysfs_dir(Path::new("/sys"), &mount("xfs")), None);
+        assert_eq!(filesystem_sysfs_dir(Path::new("/sys"), &mount("vfat")), None);
     }
 
     /// A host with no zram sums to zero, not to null: no zram means no RAM spent on swap.

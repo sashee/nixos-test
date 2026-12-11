@@ -111,6 +111,13 @@ in
   # so the spec does not rest on an upstream default staying put.
   services.fstrim.enable = true;
 
+  # Spec: PSI is active (spec/features/system/system.md), which on this kernel takes the boot
+  # parameter: it is built with PSI=y but PSI_DEFAULT_DISABLED=y (checked in the generated config
+  # of 6.18.65-stable_20261127), so without `psi=1` there is no /proc/pressure and every psi_*
+  # field of system.host is null. systemd-oomd runs here but manages no slice (nothing sets
+  # ManagedOOM*), so turning pressure tracking on does not give it anything to kill.
+  boot.kernelParams = [ "psi=1" ];
+
   # Dirty-page writeback thresholds, a quarter of the laptop values (see
   # modules/laptop-base.nix, which this host does not import). Both scales are
   # wrong for this box by default: the kernel's ratio defaults (20%/10%) allow
