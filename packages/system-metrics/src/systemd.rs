@@ -107,10 +107,43 @@ pub struct JournalCounts {
     pub crit: u64,
 }
 
-/// The name a message is attributed to. Kernel messages carry no `_SYSTEMD_UNIT`, and dropping
+/// The source for messages the kernel itself wrote. They carry no `_SYSTEMD_UNIT`, and dropping
 /// them would hide the single loudest source on the Pi: a flapping USB device once produced
 /// ~20k kernel lines in an afternoon while every systemd unit stayed quiet.
-const KERNEL_UNIT: &str = "kernel";
+const KERNEL_SOURCE: &str = "kernel";
+
+/// The source for everything else without a unit. Kept apart from the kernel's rather than folded
+/// into it, because on the Pi it was about half of what reached the kernel's err count.
+const UNATTRIBUTED_SOURCE: &str = "unattributed";
+
+/// A small number field. journald renders numbers as strings, but a caller comparing against a
+/// number should not silently get zero matches, so both spellings are accepted.
+fn small_number(value: &serde_json::Value) -> Option<u64> {
+    match value {
+        serde_json::Value::String(s) => s.parse().ok(),
+        serde_json::Value::Number(n) => n.as_u64(),
+        _ => None,
+    }
+}
+
+/// Which source an entry is counted against: its unit, the kernel, or nobody.
+///
+/// `_TRANSPORT=kernel` alone does not mean the kernel wrote the line. It marks everything journald
+/// read from /dev/kmsg, and userspace writes there too -- above all PID 1, whose messages land in
+/// kmsg as `systemd[1]` lines with no unit whenever journald is down (the restart right after
+/// switch-root, every boot). What userspace cannot do is write facility 0: the kernel puts every
+/// userspace /dev/kmsg write on LOG_USER unless the writer names another non-zero facility
+/// (`devkmsg_write`, printk.c), so facility 0 is the kernel's alone.
+///
+/// An entry whose facility is missing or unreadable is unattributed rather than guessed at.
+pub fn journal_source(entry: &serde_json::Value) -> String {
+    if let Some(unit) = entry.get("_SYSTEMD_UNIT").and_then(|u| u.as_str()).filter(|u| !u.is_empty()) {
+        return unit.to_owned();
+    }
+    let from_kmsg = entry.get("_TRANSPORT").and_then(|t| t.as_str()) == Some("kernel");
+    let facility = entry.get("SYSLOG_FACILITY").and_then(small_number);
+    if from_kmsg && facility == Some(0) { KERNEL_SOURCE } else { UNATTRIBUTED_SOURCE }.to_owned()
+}
 
 /// Counts `journalctl -o json` output, one JSON object per line.
 ///
@@ -123,23 +156,11 @@ pub fn parse_journal_counts(text: &str) -> BTreeMap<String, JournalCounts> {
         let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        // journald renders PRIORITY as a string, but a caller comparing against a number should
-        // not silently get zero matches, so both spellings are accepted.
-        let Some(priority) = entry.get("PRIORITY").and_then(|p| match p {
-            serde_json::Value::String(s) => s.parse::<u8>().ok(),
-            serde_json::Value::Number(n) => n.as_u64().map(|n| n as u8),
-            _ => None,
-        }) else {
+        let Some(priority) = entry.get("PRIORITY").and_then(small_number) else {
             continue;
         };
 
-        let unit = entry
-            .get("_SYSTEMD_UNIT")
-            .and_then(|u| u.as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| KERNEL_UNIT.to_owned());
-
-        let entry = counts.entry(unit).or_default();
+        let entry = counts.entry(journal_source(&entry)).or_default();
         match priority {
             0..=2 => entry.crit += 1,
             3 => entry.err += 1,
@@ -262,9 +283,70 @@ broken.service            loaded failed   failed  A broken unit
     #[test]
     fn kernel_messages_are_attributed_rather_than_dropped() {
         let counts = parse_journal_counts(
-            "{\"PRIORITY\":\"3\",\"_TRANSPORT\":\"kernel\",\"MESSAGE\":\"unable to enumerate\"}\n",
+            "{\"PRIORITY\":\"3\",\"_TRANSPORT\":\"kernel\",\"SYSLOG_FACILITY\":\"0\",\"MESSAGE\":\"unable to enumerate\"}\n",
         );
         assert_eq!(counts["kernel"], JournalCounts { warning: 0, err: 1, crit: 0 });
+        assert_eq!(counts.len(), 1);
+    }
+
+    fn source(json: &str) -> String {
+        journal_source(&serde_json::from_str(json).unwrap())
+    }
+
+    /// The entries that reach the journal through /dev/kmsg without being the kernel's, in the
+    /// shapes measured on the Pi: PID 1 while journald restarts after switch-root (facility 3,
+    /// once per boot at err), and a userspace write that named no facility (forced to 1).
+    #[test]
+    fn kmsg_lines_userspace_wrote_are_not_the_kernels() {
+        assert_eq!(
+            source(r#"{"_TRANSPORT":"kernel","SYSLOG_FACILITY":"3","SYSLOG_IDENTIFIER":"systemd","SYSLOG_PID":"1"}"#),
+            "unattributed"
+        );
+        assert_eq!(source(r#"{"_TRANSPORT":"kernel","SYSLOG_FACILITY":"1"}"#), "unattributed");
+        assert_eq!(source(r#"{"_TRANSPORT":"kernel","SYSLOG_FACILITY":"0"}"#), "kernel");
+        // Numbers are accepted in both spellings, like PRIORITY.
+        assert_eq!(source(r#"{"_TRANSPORT":"kernel","SYSLOG_FACILITY":0}"#), "kernel");
+    }
+
+    /// Facility 0 makes a line the kernel's only when it came through kmsg: a userspace process
+    /// can log at facility 0 over syslog(3), and the missing unit then just means journald could
+    /// not tell whose it was. Nor is a kmsg line without a facility guessed to be the kernel's.
+    #[test]
+    fn the_kernel_needs_both_the_transport_and_facility_zero() {
+        assert_eq!(source(r#"{"_TRANSPORT":"syslog","SYSLOG_FACILITY":"0"}"#), "unattributed");
+        assert_eq!(source(r#"{"_TRANSPORT":"journal"}"#), "unattributed");
+        assert_eq!(source(r#"{"_TRANSPORT":"kernel"}"#), "unattributed");
+        assert_eq!(source(r#"{"_TRANSPORT":"kernel","SYSLOG_FACILITY":"zero"}"#), "unattributed");
+        assert_eq!(source(r#"{}"#), "unattributed");
+    }
+
+    /// A unit wins whatever else the entry says, and an empty one is no unit at all.
+    #[test]
+    fn a_unit_is_the_source_when_there_is_one() {
+        assert_eq!(
+            source(r#"{"_SYSTEMD_UNIT":"init.scope","_TRANSPORT":"kernel","SYSLOG_FACILITY":"0"}"#),
+            "init.scope"
+        );
+        assert_eq!(source(r#"{"_SYSTEMD_UNIT":"","_TRANSPORT":"kernel","SYSLOG_FACILITY":"0"}"#), "kernel");
+        assert_eq!(source(r#"{"_SYSTEMD_UNIT":["a.service","b.service"]}"#), "unattributed");
+    }
+
+    /// One window, three sources: the counts of each stay apart.
+    #[test]
+    fn journal_counts_keep_kernel_and_unattributed_apart() {
+        let text = "\
+{\"PRIORITY\":\"2\",\"_TRANSPORT\":\"kernel\",\"SYSLOG_FACILITY\":\"0\"}
+{\"PRIORITY\":\"4\",\"_TRANSPORT\":\"kernel\",\"SYSLOG_FACILITY\":\"0\"}
+{\"PRIORITY\":\"3\",\"_TRANSPORT\":\"kernel\",\"SYSLOG_FACILITY\":\"3\",\"SYSLOG_IDENTIFIER\":\"systemd\"}
+{\"PRIORITY\":\"1\",\"_TRANSPORT\":\"kernel\",\"SYSLOG_FACILITY\":\"1\"}
+{\"PRIORITY\":\"3\",\"_TRANSPORT\":\"journal\",\"SYSLOG_IDENTIFIER\":\"systemd-tmpfiles\"}
+{\"PRIORITY\":\"4\",\"_TRANSPORT\":\"stdout\",\"_SYSTEMD_UNIT\":\"a.service\"}
+";
+        let counts = parse_journal_counts(text);
+        assert_eq!(counts["kernel"], JournalCounts { warning: 1, err: 0, crit: 1 });
+        assert_eq!(counts["unattributed"], JournalCounts { warning: 0, err: 2, crit: 1 });
+        assert_eq!(counts["a.service"], JournalCounts { warning: 1, err: 0, crit: 0 });
+        assert_eq!(counts.len(), 3);
     }
 
     #[test]

@@ -408,8 +408,9 @@ in
       type = lib.types.path;
       default = "/sys";
       description = ''
-        Root of sysfs: where the zram devices, the block devices behind `system.drive`, and the
-        filesystems' lifetime write counters are read.
+        Root of sysfs: where the zram devices, the block devices behind `system.drive`, the
+        filesystems' lifetime write and ext4 error counters, and the kernel's oops, warn and
+        lockup counters of `system.host` are read.
       '';
     };
 
