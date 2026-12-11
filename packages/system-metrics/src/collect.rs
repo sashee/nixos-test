@@ -286,6 +286,31 @@ pub fn parse_uptime_seconds(text: &str) -> Option<f64> {
     text.split_whitespace().next()?.parse().ok()
 }
 
+/// The cumulative stall totals of one `/proc/pressure/<resource>` file, in microseconds.
+///
+/// Each line is `some|full avg10=.. avg60=.. avg300=.. total=N`. Only `total` is taken: the
+/// averages are the kernel's smoothing over windows this producer does not sample on, while the
+/// total is a counter a consumer can difference over whatever interval it likes. Both halves are
+/// optional because the `full` line of the `cpu` file only exists from 5.13 on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PsiTotals {
+    pub some: Option<u64>,
+    pub full: Option<u64>,
+}
+
+pub fn parse_psi_totals(text: &str) -> PsiTotals {
+    let total = |kind: &str| {
+        text.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next()? != kind {
+                return None;
+            }
+            fields.find_map(|field| field.strip_prefix("total="))?.parse().ok()
+        })
+    };
+    PsiTotals { some: total("some"), full: total("full") }
+}
+
 /// What a `flake.lock` records about one input.
 ///
 /// Every field is independently optional because the lock format makes them so: a `path:` input
@@ -473,6 +498,33 @@ nixstore /nix/store 9p ro,trans=virtio 0 0
     #[test]
     fn uptime_takes_the_first_field() {
         assert_eq!(parse_uptime_seconds("12345.67 98765.43\n"), Some(12345.67));
+    }
+
+    /// Verbatim shapes: io and memory carry both lines, cpu carries a `full` line of zeroes on
+    /// current kernels and none at all before 5.13.
+    #[test]
+    fn psi_takes_the_total_of_each_line() {
+        let io = "\
+some avg10=0.00 avg60=0.12 avg300=0.03 total=14170894
+full avg10=0.00 avg60=0.10 avg300=0.02 total=13424268
+";
+        assert_eq!(parse_psi_totals(io), PsiTotals { some: Some(14170894), full: Some(13424268) });
+
+        let old_cpu = "some avg10=1.50 avg60=0.80 avg300=0.20 total=22006935\n";
+        assert_eq!(parse_psi_totals(old_cpu), PsiTotals { some: Some(22006935), full: None });
+    }
+
+    /// `some` is a prefix of nothing and `full` of nothing, but a parser keyed on substrings
+    /// would still read `avg10=` as a total or match `full` inside `some`'s line.
+    #[test]
+    fn psi_matches_the_line_kind_and_the_total_key_exactly() {
+        let text = "\
+full avg10=0.00 avg60=0.00 avg300=0.00 total=7
+some avg10=9.99 avg60=0.00 avg300=0.00 total=11
+";
+        assert_eq!(parse_psi_totals(text), PsiTotals { some: Some(11), full: Some(7) });
+        assert_eq!(parse_psi_totals("some avg10=0.00 total=x\n").some, None);
+        assert_eq!(parse_psi_totals(""), PsiTotals::default());
     }
 
     #[test]

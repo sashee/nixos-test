@@ -405,6 +405,48 @@ nixpkgs.lib.nixos.runTest {
         return int(node.succeed("date +%s").strip())
 
 
+    def kernel_number(path):
+        # None where this kernel has no such file, which is what the producer must report as null.
+        out = machine.succeed(f"cat {path} 2>/dev/null || true").strip()
+        return int(out) if out else None
+
+
+    # The system.host counters, keyed by field, with the file each one is read from.
+    KERNEL_COUNTERS = {
+        "oops_count": "/sys/kernel/oops_count",
+        "warn_count": "/sys/kernel/warn_count",
+        "hung_task_detect_count": "/proc/sys/kernel/hung_task_detect_count",
+        "softlockup_count": "/sys/kernel/softlockup_count",
+        "hardlockup_count": "/sys/kernel/hardlockup_count",
+        "rcu_stall_count": "/sys/kernel/rcu_stall_count",
+    }
+
+    TAINTED = "/proc/sys/kernel/tainted"
+
+
+    def psi_totals():
+        # In seconds, keyed by the system.host field each line would be reported as -- including
+        # psi_cpu_full, which the spec leaves out and the comparisons below therefore never read.
+        totals = {}
+        for resource in ["io", "memory", "cpu"]:
+            for line in machine.succeed(f"cat /proc/pressure/{resource}").splitlines():
+                kind, *fields = line.split()
+                total = dict(field.split("=") for field in fields)["total"]
+                totals[f"psi_{resource}_{kind}_total_seconds"] = int(total) / 1e6
+        return totals
+
+
+    def monotonic_seconds():
+        # /proc/timer_list's "now" is ktime_get(), i.e. CLOCK_MONOTONIC -- the clock the record
+        # claims, which /proc/uptime (CLOCK_BOOTTIME) is not. grep in the guest: the file is long.
+        return int(machine.succeed("grep -m1 '^now at' /proc/timer_list").split()[2]) / 1e9
+
+
+    def host_batch():
+        # One run's system.host body. Filtered by type in the query, so the read stays small.
+        return bodies(collect_batch("type=system.host&limit=100"), "system.host")[0]
+
+
     start_all()
     machine.wait_for_unit("multi-user.target")
     build_hwmon_fixture()
@@ -674,12 +716,36 @@ nixpkgs.lib.nixos.runTest {
         host = bodies(measurements, "system.host")[0]
         assert set(host) == {
             "uptime_seconds",
+            "monotonic_time_seconds",
             "kernel_release",
             "nixos_version",
             "common_commit_id",
             "common_last_modified",
             "common_ref",
+            "oops_count",
+            "warn_count",
+            "hung_task_detect_count",
+            "psi_io_full_total_seconds",
+            "psi_io_some_total_seconds",
+            "psi_memory_full_total_seconds",
+            "psi_memory_some_total_seconds",
+            "psi_cpu_some_total_seconds",
+            "tainted",
+            "softlockup_count",
+            "hardlockup_count",
+            "rcu_stall_count",
         }, host
+
+        # The same for the filesystems: the error counters are ext4's, and every other filesystem
+        # still carries the keys, as nulls.
+        for m in measurements:
+            if m["type"] != "system.filesystem":
+                continue
+            body = m["body"]
+            assert {"errors_count", "last_error_seconds_ago", "warning_count"} <= set(body), m
+            if m["attributes"]["record.attributes.fstype"] != "ext4":
+                assert body["errors_count"] is None and body["warning_count"] is None, m
+                assert body["last_error_seconds_ago"] is None, m
 
     with subtest("the deployed source revision is read out of the flake lock"):
         host = bodies(measurements, "system.host")[0]
@@ -975,6 +1041,198 @@ nixpkgs.lib.nixos.runTest {
         assert lifetime is not None and lifetime > 0, roots[0]
         assert lifetime % 1024 == 0, roots[0]
 
+        # The same directory carries ext4's error counters: read, and on a healthy root, clean.
+        # A last_error_time of 0 means "never", so there is no age to report.
+        assert roots[0]["body"]["errors_count"] == 0, roots[0]
+        assert roots[0]["body"]["last_error_seconds_ago"] is None, roots[0]
+        assert roots[0]["body"]["warning_count"] == 0, roots[0]
+
+    with subtest("the host record carries the kernel's clock, stall totals and health counters"):
+        # Each value is bracketed by a read of its source just before and just after the run. That
+        # is what pins the file, the line and the unit: microseconds left unconverted, the wall
+        # clock instead of the monotonic one, or `full` read as `some` all land outside.
+        psi_before, counters_before = psi_totals(), {
+            key: kernel_number(path) for key, path in KERNEL_COUNTERS.items()
+        }
+        taint_before, clock_before = kernel_number(TAINTED), monotonic_seconds()
+        host = host_batch()
+        clock_after, taint_after = monotonic_seconds(), kernel_number(TAINTED)
+        counters_after, psi_after = {
+            key: kernel_number(path) for key, path in KERNEL_COUNTERS.items()
+        }, psi_totals()
+
+        assert clock_before <= host["monotonic_time_seconds"] <= clock_after, (
+            clock_before, host, clock_after
+        )
+        # Read at the start of the run, before the CPU sample sleeps; uptime is read after it, and
+        # CLOCK_BOOTTIME never runs behind CLOCK_MONOTONIC.
+        assert host["monotonic_time_seconds"] <= host["uptime_seconds"], host
+
+        # spec/features/system/system.md has PSI on, so none of the five may be missing -- on the
+        # aarch64 run, that is the Pi kernel's psi=1 reaching the producer.
+        for key in [
+            "psi_io_full_total_seconds", "psi_io_some_total_seconds",
+            "psi_memory_full_total_seconds", "psi_memory_some_total_seconds",
+            "psi_cpu_some_total_seconds",
+        ]:
+            assert host[key] is not None, (key, host)
+            assert psi_before[key] <= host[key] <= psi_after[key], (
+                key, psi_before[key], host[key], psi_after[key]
+            )
+
+        for key, before in counters_before.items():
+            if before is None:
+                # This kernel was built without the detector, and the record says so.
+                assert host[key] is None and counters_after[key] is None, (key, host)
+            else:
+                assert before <= host[key] <= counters_after[key], (
+                    key, before, host[key], counters_after[key]
+                )
+        # Present on every kernel these checks boot (6.18 on both arches), so the bracket above
+        # was not null against null for the three the subtests below make move.
+        for key in ["oops_count", "warn_count", "hung_task_detect_count"]:
+            assert host[key] is not None, (key, host)
+
+        # Taint only ever gains bits, so the reading sits between the two as a set of bits.
+        assert host["tainted"] & taint_before == taint_before, (taint_before, host)
+        assert host["tainted"] & ~taint_after == 0, (host, taint_after)
+
+    # A filesystem of this file's own, for the next three subtests: they cause real kernel
+    # incidents, and they need somewhere to cause them that nothing else here reads. Loop rather
+    # than another virtio disk, so system.drive's device set stays as the drive subtests count it.
+    ERRFS = "/mnt/ext4-errors"
+
+    with subtest("a real ext4 error moves the filesystem's error counters and the kernel's"):
+        # errors=continue keeps the filesystem writable after the error, which the hung-task
+        # subtest below needs. warn_on_error makes ext4 WARN on it: a genuine kernel warning, the
+        # only way this file can move warn_count and the W taint.
+        machine.succeed(
+            "truncate -s 64M /root/ext4-errors.img",
+            "mkfs.ext4 -q /root/ext4-errors.img",
+            f"mkdir -p {ERRFS}",
+        )
+        loop = machine.succeed("losetup --find --show /root/ext4-errors.img").strip()
+        machine.succeed(f"mount -o errors=continue,warn_on_error {loop} {ERRFS}")
+        errfs_sysfs = f"/sys/fs/ext4/{loop.removeprefix('/dev/')}"
+
+        def errfs(batch):
+            found = by_attr(batch, "system.filesystem", "mountpoint", ERRFS)
+            assert len(found) == 1, f"{ERRFS} was not reported exactly once: {found}"
+            return found[0]["body"]
+
+        # Found through the mountpoint's device number, so a loop device works like the SD card's
+        # partition and the dm-0 under LUKS do.
+        clean = errfs(collect_batch("type=system.filesystem&limit=200"))
+        assert clean["errors_count"] == 0, clean
+        assert clean["last_error_seconds_ago"] is None, clean
+        assert clean["warning_count"] == 0, clean
+
+        warn_before = kernel_number(KERNEL_COUNTERS["warn_count"])
+        taint_before = kernel_number(TAINTED)
+        # ext4's own test hook: the same ext4_error() path a corrupt block takes.
+        machine.succeed(f"echo 'system-metrics test error' > {errfs_sysfs}/trigger_fs_error")
+        # With errors=continue, ext4 writes the error into the superblock from a workqueue, so the
+        # count appears shortly after the write rather than on its return.
+        machine.wait_until_succeeds(f"test $(cat {errfs_sysfs}/errors_count) -eq 1", timeout=60)
+        error_time = int(machine.succeed(f"cat {errfs_sysfs}/last_error_time"))
+
+        now_before = unix_seconds(machine)
+        errored = errfs(collect_batch("type=system.filesystem&limit=200"))
+        now_after = unix_seconds(machine)
+        assert errored["errors_count"] == 1, errored
+        # Wall-clock now minus the superblock's last_error_time, taken during the run.
+        assert now_before - error_time <= errored["last_error_seconds_ago"] <= now_after + 1 - error_time, (
+            now_before, error_time, errored, now_after
+        )
+        # Not something this file can move (an ext4 warning has no test hook), but it is read:
+        # the value the kernel holds now, not a null.
+        assert errored["warning_count"] == kernel_number(f"{errfs_sysfs}/warning_count"), errored
+
+        host = host_batch()
+        assert warn_before < host["warn_count"] <= kernel_number(KERNEL_COUNTERS["warn_count"]), (
+            warn_before, host
+        )
+        # W is the bit a WARN sets. Had anything on this node WARNed at boot it would already be
+        # set and could not move -- warn_count above is the evidence that does not depend on that.
+        TAINT_WARN = 1 << 9
+        assert host["tainted"] & TAINT_WARN, (taint_before, host)
+        assert host["tainted"] & taint_before == taint_before, (taint_before, host)
+
+    with subtest("a task stuck in uninterruptible sleep is counted as hung"):
+        # A writer on a frozen filesystem sleeps uninterruptibly until the thaw, which is what the
+        # hung-task detector looks for -- given a timeout short enough to see it within a test.
+        # Refused outright if the detector would panic the node instead of counting.
+        assert kernel_number("/proc/sys/kernel/hung_task_panic") == 0
+        hung_timeout = machine.succeed("cat /proc/sys/kernel/hung_task_timeout_secs").strip()
+        hung_before = kernel_number(KERNEL_COUNTERS["hung_task_detect_count"])
+        machine.succeed(f"fsfreeze --freeze {ERRFS}")
+        try:
+            machine.succeed(
+                "systemd-run --unit=test-frozen-writer --collect "
+                f"/run/current-system/sw/bin/touch {ERRFS}/blocked",
+                "sysctl -w kernel.hung_task_timeout_secs=1",
+            )
+            machine.wait_until_succeeds(
+                f"test $(cat {KERNEL_COUNTERS['hung_task_detect_count']}) -gt {hung_before}",
+                timeout=120,
+            )
+        finally:
+            machine.succeed(
+                f"sysctl -w kernel.hung_task_timeout_secs={hung_timeout}",
+                f"fsfreeze --unfreeze {ERRFS}",
+            )
+        machine.wait_until_succeeds(f"test -e {ERRFS}/blocked")
+
+        host = host_batch()
+        hung_now = kernel_number(KERNEL_COUNTERS["hung_task_detect_count"])
+        assert hung_before < host["hung_task_detect_count"] <= hung_now, (hung_before, host, hung_now)
+
+    with subtest("journal records are per unit, the kernel's own lines, or unattributed"):
+        # Three lines that come out of /dev/kmsg with _TRANSPORT=kernel and no unit, none of them
+        # the kernel's: two in the shape of PID 1's messages while journald is down (facility 3,
+        # `systemd[1]:`), and a userspace write that named no facility, which the kernel files
+        # under LOG_USER. Alert level, where the real kernel says nothing on a healthy node, so a
+        # count that let them in as the kernel's would overshoot the bound below.
+        machine.succeed(
+            "echo '<25>systemd[1]: system-metrics-kmsg-test: logged while journald was down' > /dev/kmsg",
+            "echo '<25>systemd[1]: system-metrics-kmsg-test: logged while journald was down' > /dev/kmsg",
+            "echo '<1>test-writer: system-metrics-kmsg-test written with no facility' > /dev/kmsg",
+        )
+        # journald imports kmsg asynchronously. The marker is past each line's `ident:` prefix,
+        # which journald moves into SYSLOG_IDENTIFIER and --grep does not search.
+        machine.wait_until_succeeds(
+            "test $(journalctl -b -q -p alert --grep system-metrics-kmsg-test -o json | wc -l) -eq 3"
+        )
+        journal = collect_batch("type=system.journal&limit=500")
+
+        def source(name):
+            found = by_attr(journal, "system.journal", "unit", name)
+            assert len(found) == 1, f"no single journal record for {name}: {found}"
+            return found[0]["body"]
+
+        def genuine_kernel(priorities):
+            # Every line the kernel itself wrote this boot at these priorities: a superset of the
+            # window, so an upper bound on what the "kernel" record may count. Counted in the
+            # guest, so only a number crosses the backdoor.
+            return int(machine.succeed(
+                f"journalctl -b -q -p {priorities} _TRANSPORT=kernel SYSLOG_FACILITY=0 "
+                "-o json --output-fields=PRIORITY | wc -l"
+            ))
+
+        # The subtests above each made the kernel print: the ext4 error at crit, the hung-task
+        # report at err, and the WARN's cut-here line and trace at warning.
+        kernel = source("kernel")
+        assert 1 <= kernel["crit"] <= genuine_kernel("emerg..crit"), kernel
+        assert 1 <= kernel["err"] <= genuine_kernel("err..err"), kernel
+        assert 1 <= kernel["warning"] <= genuine_kernel("warning..warning"), kernel
+        assert kernel["window_seconds"] == 900, kernel
+
+        unattributed = source("unattributed")
+        assert unattributed["crit"] >= 3, unattributed
+        assert unattributed["window_seconds"] == 900, unattributed
+
+        machine.succeed(f"umount {ERRFS}", f"losetup --detach {loop}", "rm /root/ext4-errors.img")
+
     with subtest("port 22 is reported closed until the failsafe opens it"):
         failsafe = bodies(measurements, "system.iroh_failsafe")[0]
         assert failsafe["port_22_open"] is False, failsafe
@@ -1010,9 +1268,13 @@ nixpkgs.lib.nixos.runTest {
         assert generation["count"] == 1, generation
 
     with subtest("each run appends a new batch instead of overwriting the last"):
-        before = query("type=system.memory&limit=10")
-        collect_batch("type=system.memory&limit=10")
-        after = query("type=system.memory&limit=10")
+        # A limit well above the runs this file makes, one memory row each: a count compared
+        # under a cap the store has already reached reads (n, n) however many rows were added.
+        everything = "type=system.memory&limit=1000"
+        before = query(everything)
+        assert len(before) < 1000, "the limit no longer covers every run"
+        collect_batch(everything)
+        after = query(everything)
         assert len(after) == len(before) + 1, (len(before), len(after))
         # Ordered event_time DESC, so the newest is first and must be strictly newer.
         assert int(after[0]["event_time_unix_nano"]) > int(before[0]["event_time_unix_nano"])
