@@ -5,6 +5,7 @@
 * vm.dirty_bytes = 268435456
 * vm.dirty_background_bytes = 67108864
 * fstrim timer is enabled
+* PSI is active (/proc/pressure exists)
 
 ### IO scheduler
 
