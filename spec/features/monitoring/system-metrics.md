@@ -184,11 +184,13 @@ for every systemd timer in [nixos-upgrade, nix-gc, connectivity-watchdog, time-c
 
 #### journal
 
-for every systemd unit, plus the kernel (unit: "kernel", SYSLOG_FACILITY=0), plus unit: "unattributed" for other entries without a unit
-that logged >= warning since (now - interval)
+one record per source that logged >= warning since (now - interval)
 
 * attributes:
-    * unit: unit name, or "kernel", or "unattributed"
+    * unit:
+        * the value of `_SYSTEMD_UNIT` if set
+        * "kernel" if `_TRANSPORT=kernel` and `SYSLOG_FACILITY=0`
+        * "unattributed" otherwise
 * body:
     * warning: number of 4 priority messages in the last period
     * err: number of 3 priority messages in the last period
