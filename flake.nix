@@ -4,7 +4,10 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
-    nixos-raspberrypi.url = "github:nvmd/nixos-raspberrypi";
+    # `main`, the branch upstream calls stable, not the default `develop`: develop takes
+    # breaking changes (the nixos-26.11 move) ahead of a release, and the nightly lock update
+    # would pull them in and block every other input's update until the Pi config is fixed.
+    nixos-raspberrypi.url = "github:nvmd/nixos-raspberrypi/main";
     # The flakes below are all consumed the same way. Their NixOS modules build with the host's
     # own `pkgs`, and their checks run here through `lib.checksFor` with each machine's own
     # package set (pkgsRpi on aarch64). So the `follows` only keep second copies of nixpkgs,
