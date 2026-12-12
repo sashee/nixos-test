@@ -222,15 +222,27 @@ let
         fi
         systemctl stop "$restart"
 
-        state=$(systemctl show --property=ActiveState --value "$unit")
-        substate=$(systemctl show --property=SubState --value "$unit")
         # A start or restart job: the restart's stop half shows the unit deactivating, and between
-        # its halves the unit is inactive.
-        starting=false
-        if systemctl list-jobs --full --no-legend \
-          | awk -v unit="$unit" '$2 == unit && ($3 == "start" || $3 == "restart") { found = 1 } END { exit !found }'; then
-          starting=true
-        fi
+        # its halves the unit is inactive. Read before the state, as no read sees both at once: a
+        # start that ends in between leaves the unit failed or, crash looping, waiting out
+        # RestartSec, which reads as activating. The other way round, the cleanup of its failure
+        # reads as deactivating, and then there is no job any more.
+        look() {
+          starting=false
+          if systemctl list-jobs --full --no-legend \
+            | awk -v unit="$unit" '$2 == unit && ($3 == "start" || $3 == "restart") { found = 1 } END { exit !found }'; then
+            starting=true
+          fi
+          state=$(systemctl show --property=ActiveState --value "$unit")
+          substate=$(systemctl show --property=SubState --value "$unit")
+        }
+        look
+        # Deactivating with no job: a stop under way, or a unit that exited or crashed, cleaning up
+        # on its way to failed or to an automatic restart. Only where it lands tells which.
+        while [ "$state" = deactivating ] && [ "$starting" = false ]; do
+          sleep 0.2
+          look
+        done
 
         # Started again afterwards: a unit that is up or on its way up, a crash loop waiting out
         # RestartSec included. A unit stopped by hand, or failed, is left as it is.

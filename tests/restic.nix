@@ -167,6 +167,16 @@ nixpkgs.lib.nixos.runTest {
       (quiescedService "quiesced-crashing")
       { serviceConfig = { Restart = "on-failure"; RestartSec = "2s"; }; }
     ];
+    # Long-running, like pw-mgr and media-store (Type=simple, Restart=on-failure). Its cleanup after
+    # it exits waits while /run/quiesce-crash-hold exists: crashed, it is "deactivating" with no job
+    # queued for that long, on its way to an automatic restart.
+    systemd.services.quiesced-crashed = {
+      wantedBy = [ "multi-user.target" ];
+      unitConfig.StartLimitIntervalSec = 0;
+      serviceConfig = { Restart = "on-failure"; RestartSec = "2s"; };
+      script = "exec sleep infinity";
+      postStop = "while [ -e /run/quiesce-crash-hold ]; do sleep 0.2; done";
+    };
 
     virtualisation.qemu.options = [
       "-rtc"
@@ -224,7 +234,7 @@ nixpkgs.lib.nixos.runTest {
     common.restic.backups.quiesce = resticLib.rest {
       credentialDirectory = "/etc/credentials/restic/quiesce";
       paths = [ "/home/backup-user/quiesce" ];
-      stopServices = [ "quiesced-one.service" "quiesced-two.service" "quiesced-starting.service" "quiesced-crashing.service" ];
+      stopServices = [ "quiesced-one.service" "quiesced-two.service" "quiesced-starting.service" "quiesced-crashing.service" "quiesced-crashed.service" ];
       prune.opts = [ "--keep-last 99" ];
       timerConfig = null;
     };
@@ -501,7 +511,7 @@ nixpkgs.lib.nixos.runTest {
     client.fail("systemctl cat restic-backups-quiesce.service | grep -F 'RestrictAddressFamilies=' | grep -F 'AF_UNIX'")
     def unit_list(unit, prop):
         return client.succeed(f"systemctl show {unit} -p {prop} --value").split()
-    QUIESCED = ["quiesced-one", "quiesced-two", "quiesced-starting", "quiesced-crashing"]
+    QUIESCED = ["quiesced-one", "quiesced-two", "quiesced-starting", "quiesced-crashing", "quiesced-crashed"]
     quiesce_units = [f"restic-quiesce-{u}.service" for u in QUIESCED]
     # BindsTo= releases the hold however the backup ends; not After= it, which would deadlock.
     assert unit_list("restic-hold-quiesce.service", "BindsTo") == ["restic-backups-quiesce.service"]
@@ -618,7 +628,7 @@ nixpkgs.lib.nixos.runTest {
         retry(lambda _: all(quiesce_state(u) in ("inactive", "failed") for u in QUIESCED), 120)
 
     write_rest_credentials("quiesce")
-    client.succeed("systemctl start quiesced-one.service quiesced-two.service")
+    client.succeed("systemctl start quiesced-one.service quiesced-two.service quiesced-crashed.service")
     client.succeed("grep -F running /home/backup-user/quiesce/quiesced-one")
 
     client.succeed("systemctl start restic-backups-quiesce.service")
@@ -813,6 +823,28 @@ nixpkgs.lib.nixos.runTest {
     assert client.succeed("systemctl show restic-backups-quiesce.service -p ActiveState --value").strip() == "activating"
 
     backend.succeed("systemctl kill --signal=SIGCONT restic-rest-normal.service")
+    client.wait_until_succeeds("systemctl show restic-backups-quiesce.service -p ActiveState --value | grep -Eqx 'inactive|failed'", timeout=300)
+    assert service_result("quiesce") == "success", service_result("quiesce")
+    released()
+    for u in QUIESCED:
+        client.succeed(f"systemctl is-active --quiet {u}.service")
+
+    # --- a running unit that crashed just before the backup ---
+    # Still cleaning up, it is "deactivating" with no job queued, like a unit being stopped by hand,
+    # but on its way to an automatic restart. It is waited for, then stopped like the crash loop
+    # above, and started after the backup. Taken for stopped by hand, it would be left down for good:
+    # the backup's stop, pending as the cleanup ends, suppresses the automatic restart. The sleep is
+    # for the quiesce unit to look while it is deactivating, TCG included; once it has looked, it
+    # can only be waiting.
+    client.succeed("touch /run/quiesce-crash-hold")
+    client.succeed("systemctl kill --signal=SIGKILL quiesced-crashed.service")
+    client.wait_until_succeeds("systemctl show quiesced-crashed.service -p SubState --value | grep -Fqx stop-post")
+    client.succeed("systemctl start --no-block restic-backups-quiesce.service")
+    client.wait_until_succeeds("systemctl show restic-quiesce-quiesced-crashed.service -p ActiveState --value | grep -Fqx activating")
+    client.sleep(10)
+    assert client.succeed("systemctl show quiesced-crashed.service -p ActiveState --value").strip() == "deactivating"
+    assert client.succeed("systemctl show restic-backups-quiesce.service -p SubState --value").strip() == "start-pre"
+    client.succeed("rm /run/quiesce-crash-hold")
     client.wait_until_succeeds("systemctl show restic-backups-quiesce.service -p ActiveState --value | grep -Eqx 'inactive|failed'", timeout=300)
     assert service_result("quiesce") == "success", service_result("quiesce")
     released()
