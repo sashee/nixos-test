@@ -52,6 +52,9 @@ filtered for only the useful drives
     * lifetime_written_bytes: /sys/fs/<fstype>/<dev>/lifetime_write_kbytes * 1024,
       ext4 and f2fs only; persists across reboots; <dev> is the block device the mount
       sits on (mmcblk0p2, dm-0 under LUKS)
+    * errors_count: /sys/fs/<fstype>/<dev>/errors_count, only ext4
+    * last_error_seconds_ago: /sys/fs/<fstype>/<dev>/last_error_time, only ext4, missing if 0
+    * warning_count: /sys/fs/<fstype>/<dev>/warning_count, only ext4
 
 #### drive
 
@@ -115,11 +118,24 @@ for every physical block device: whole disks under /sys/block with a `device` li
 
 * body:
     * uptime_seconds: /proc/uptime
+    * monotonic_time_seconds: CLOCK_MONOTONIC
     * kernel_release: /proc/sys/kernel/osrelease
     * nixos_version: /run/current-system/nixos-version
     * common_commit_id: flake.lock
     * common_last_modified: flake.lock
     * common_ref : flake.lock
+    * oops_count: /sys/kernel/oops_count
+    * warn_count: /sys/kernel/warn_count
+    * hung_task_detect_count: /proc/sys/kernel/hung_task_detect_count
+    * psi_io_full_total_seconds: /proc/pressure/io, `full` line, total value / 1e6
+    * psi_io_some_total_seconds: /proc/pressure/io, `some` line, total value / 1e6
+    * psi_memory_full_total_seconds: /proc/pressure/memory, `full` line, total value / 1e6
+    * psi_memory_some_total_seconds: /proc/pressure/memory, `some` line, total value / 1e6
+    * psi_cpu_some_total_seconds: /proc/pressure/cpu, `some` line, total value / 1e6
+    * tainted: /proc/sys/kernel/tainted
+    * softlockup_count: /sys/kernel/softlockup_count
+    * hardlockup_count: /sys/kernel/hardlockup_count
+    * rcu_stall_count: /sys/kernel/rcu_stall_count
 
 #### iroh_failsafe
 
@@ -168,10 +184,13 @@ for every systemd timer in [nixos-upgrade, nix-gc, connectivity-watchdog, time-c
 
 #### journal
 
-journal for every systemd unit that logged >= warning since (now - interval)
+one record per source that logged >= warning since (now - interval)
 
 * attributes:
-    * unit: unit name
+    * unit:
+        * the value of `_SYSTEMD_UNIT` if set
+        * "kernel" if `_TRANSPORT=kernel` and `SYSLOG_FACILITY=0`
+        * "unattributed" otherwise
 * body:
     * warning: number of 4 priority messages in the last period
     * err: number of 3 priority messages in the last period

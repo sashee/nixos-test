@@ -5,7 +5,7 @@
 }:
 
 # The shared System feature (spec/features/system/system.md): zram swap, the
-# byte-based dirty-page writeback thresholds, and the fstrim timer. The zram assertions are
+# byte-based dirty-page writeback thresholds, the fstrim timer, and PSI. The zram assertions are
 # value-agnostic because the hosts size it differently; the writeback ones are
 # not, so the expected values come in as arguments -- the per-host numbers live
 # in flake.nix next to the other spec constants (gcOptions, keptAfterGc).
@@ -99,6 +99,19 @@ nixpkgs.lib.nixos.runTest {
     # the timer is armed in this boot, not only linked into timers.target.
     assert machine.succeed("systemctl is-enabled fstrim.timer").strip() == "enabled"
     machine.succeed("systemctl is-active fstrim.timer")
+
+    with subtest("PSI is active"):
+        # spec/features/system/system.md: the files exist, each with the `some` line every
+        # resource has. On the aarch64 node this is the deciding check -- the Pi's kernel is built
+        # PSI_DEFAULT_DISABLED, so without the boot parameter there is no /proc/pressure at all.
+        # The x86 kernels turn PSI on by default and would pass without it, so the parameter is
+        # asserted too: it is what keeps the spec off a kernel config default.
+        machine.succeed("grep -qw psi=1 /proc/cmdline")
+        for resource in ["cpu", "io", "memory"]:
+            machine.succeed(
+                "grep -qE '^some avg10=[0-9.]+ avg60=[0-9.]+ avg300=[0-9.]+ total=[0-9]+$' "
+                f"/proc/pressure/{resource}"
+            )
 
     with subtest("BFQ is loaded at boot"):
         # Every disk lists the schedulers the kernel has registered, and bfq is a module, so

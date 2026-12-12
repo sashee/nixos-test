@@ -19,6 +19,11 @@
   # set here so the spec does not rest on an upstream default staying put.
   services.fstrim.enable = true;
 
+  # Spec: PSI is active (spec/features/system/system.md). The nixpkgs kernel already enables it
+  # by default; asked for here so the spec does not rest on that config default staying put
+  # (the Pi's kernel is built default-disabled -- see hosts/rpi5/configuration.nix).
+  boot.kernelParams = [ "psi=1" ];
+
   # Byte-based dirty-page writeback thresholds, replacing the kernel's
   # RAM-proportional dirty_ratio/dirty_background_ratio defaults (20%/10%).
   # Setting either byte knob zeroes its ratio counterpart, so these become the
