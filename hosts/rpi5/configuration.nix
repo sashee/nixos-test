@@ -152,7 +152,7 @@ in
   # anya-feher-laptop forces it back off, so there is no common default to inherit.
   #
   # The Pi's kernel side is already in place: `bluetooth`, `btbcm`, `btqca`, `btsdio` and
-  # `hci_uart` are in hosts/rpi5/required-modules.txt (they came from the loaded-module
+  # `hci_uart` are in spec/features/rpi/required-modules.txt (they came from the loaded-module
   # snapshot, so the onboard CYW43 radio is bound whether or not bluetoothd runs). What these
   # two options add is BlueZ, bluetoothd, its D-Bus policy and adapter management.
   hardware.bluetooth.enable = true;
@@ -623,9 +623,11 @@ in
   # Fail the build (and so the nightly auto-upgrade) if the configured kernel
   # is missing any module the Pi uses -- a loud, pre-reboot error when switching
   # kernels (e.g. to mainline) instead of dead hardware after the upgrade reboot.
+  # The list is the spec's own (spec/rpi-features.md, "Checked requirements"). The firmware
+  # and device tree halves are in ./hardware-checks.nix, which only mkRpi5 composes.
   common.requiredKernelModules = {
     enable = true;
-    file = ./required-modules.txt;
+    file = ../../spec/features/rpi/required-modules.txt;
   };
 
   boot.kernelPatches = [{

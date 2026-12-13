@@ -440,6 +440,9 @@
         modules = [
           nixos-raspberrypi.nixosModules.sd-image
           ({ ... }: { imports = with nixos-raspberrypi.nixosModules; [ raspberry-pi-5.base ]; })
+          # The firmware and device tree checks. They are here and not in rpi5HostModules
+          # because their subject only exists with the two modules above; see the file.
+          ./hosts/rpi5/hardware-checks.nix
         ] ++ rpi5HostModules ++ modules;
       };
       # Laptop hosts: config lives in-repo; the machine-unique parts (LUKS
@@ -1067,10 +1070,14 @@
         pw-mgr = pwMgrInstanceTestRpi;
         media-store = mediaStoreInstanceTestRpi;
       }) // {
-        # Pure build check, no VM: every module in hosts/rpi5/required-modules.txt
-        # exists in the Pi kernel (see modules/required-kernel-modules.nix). Kept
-        # outside the dropKvm mapAttrs since it isn't a runTest derivation.
+        # Pure build checks, no VM, on the deployed config (spec/rpi-features.md,
+        # "Checked requirements"): every module in spec/features/rpi/required-modules.txt
+        # exists in the Pi kernel, every firmware file is in the firmware directory, and
+        # every device tree node is in the booted DTB (modules/required-*.nix). Kept outside
+        # the dropKvm mapAttrs since they aren't runTest derivations.
         required-kernel-modules = rpi5Base.config.system.build.requiredKernelModulesCheck;
+        required-firmware = rpi5Base.config.system.build.requiredFirmwareCheck;
+        required-device-tree = rpi5Base.config.system.build.requiredDeviceTreeCheck;
       };
 
       # ---------------------------------------------------------------------------
@@ -1108,7 +1115,7 @@
         #    RestrictFileSystems= actually works on this node and no-ops on the real one.
         #    No ported check asserts on it; one that did would belong in the aarch64 set.
         boot.kernelPatches = lib.mkForce [ ];
-        # 2. required-modules.txt is a snapshot of the live Pi (rp1_*, raspberrypi_*, vc4,
+        # 2. The required-modules list is a snapshot of the live Pi (rp1_*, raspberrypi_*, vc4,
         #    aes_ce_*, macb). The check is wired into system.checks, so it runs as part of
         #    every toplevel build and this node would not build at all. Forced off rather
         #    than pointed at a second x86 list: the list IS the point, and a parallel one
@@ -1217,7 +1224,8 @@
       # whose subject the Pi is the host that deploys.
       #
       # required-kernel-modules stays out and has no x86 twin: it is aarch64 by definition
-      # (see rpi5X86Kernel).
+      # (see rpi5X86Kernel). Nor do required-firmware and required-device-tree, whose
+      # subject only mkRpi5 composes (see hosts/rpi5/hardware-checks.nix).
       rpi5X86Checks = builtins.mapAttrs (_: dropKvm) ({
         rpi5-x86-doh = rpi5X86Test ./tests/doh.nix {
           machineModule = rpi5X86SystemModule;
