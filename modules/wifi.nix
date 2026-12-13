@@ -8,6 +8,12 @@
 # that is down -- so it went on using the permanent MAC (DHCPv4 never worked; the IPv6
 # link-local, router solicitations and DHCPv6 DUID all carried it). iwd's own DHCP drops any
 # network without DHCPv4, and the hosts must work on IPv6-only ones (spec/features/system).
+#
+# Known limitation, accepted (2026-12): after a failed WPA handshake NetworkManager takes the
+# stored password for wrong and asks a secret agent for a new one. A host with no agent (the Pi)
+# then stops autoconnecting that network until a reboot -- a router still starting up or a marginal
+# signal is enough to cause it. On the Pi the connectivity watchdog's reboot bounds that to ~3h.
+# It never happened in 24 days of the Pi's iwd journal (every boot joined first time).
 {
   networking.networkmanager = {
     enable = true;

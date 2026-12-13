@@ -162,17 +162,19 @@ nixpkgs.lib.nixos.runTest {
           done
           install -d /run/test-wifi
 
-          # Everything on the medium but beacons, and the node's DHCP messages per network.
+          # Everything on the medium but beacons; and per network, the traffic that carries the
+          # node's addresses above the 802.11 header: its DHCP messages, ARP and ICMPv6 (neighbour
+          # discovery). Not the rest, which only repeats them and would grow the files.
           ip link set hwsim0 up
           systemd-run --collect --unit=test-air \
             ${pkgs.tcpdump}/bin/tcpdump -i hwsim0 -U -w /run/test-wifi/air.pcap \
             'not (type mgt subtype beacon)'
           for i in wlan1 wlan2; do
-            systemd-run --collect --unit="test-dhcp-$i" ip netns exec ap \
-              ${pkgs.tcpdump}/bin/tcpdump -i "$i" -U -w "/run/test-wifi/dhcp-$i.pcap" \
-              'udp dst port 67 or udp dst port 547'
+            systemd-run --collect --unit="test-link-$i" ip netns exec ap \
+              ${pkgs.tcpdump}/bin/tcpdump -i "$i" -U -w "/run/test-wifi/link-$i.pcap" \
+              'udp dst port 67 or udp dst port 547 or arp or icmp6'
           done
-          for u in test-air test-dhcp-wlan1 test-dhcp-wlan2; do
+          for u in test-air test-link-wlan1 test-link-wlan2; do
             until journalctl -u "$u" -o cat | grep -q 'listening on'; do sleep 0.2; done
           done
 
@@ -255,7 +257,7 @@ nixpkgs.lib.nixos.runTest {
           assert leaks == 0, f"{leaks} frames carried the permanent MAC {perm}"
 
 
-      # --- DHCP: the client's messages, decoded from a pcap of Ethernet frames ------------------
+      # --- What the access point heard, decoded from its pcap of Ethernet frames ---------------
 
       def pcap_frames(pcap):
           magic, = struct.unpack("<I", pcap[:4])
@@ -311,6 +313,8 @@ nixpkgs.lib.nixos.runTest {
                           ids[key].add(opts[code].hex())
                   named += [f"DHCPv4 option {c}" for c in (12, 81) if c in opts]
               elif ethertype == 0x86DD:
+                  if frame[14 + 6] == 58:
+                      continue  # ICMPv6: see link_addresses
                   assert frame[14 + 6] == 17, "DHCPv6 behind an extension header"
                   opts = dhcp6_options(frame[14 + 40 + 8:])
                   counts["v6"] += 1
@@ -321,8 +325,45 @@ nixpkgs.lib.nixos.runTest {
           return ids, named, counts
 
 
+      def eui64(mac):
+          """The IPv6 interface identifier that link-local and SLAAC addressing derive from a MAC."""
+          b = bytes.fromhex(mac.replace(":", ""))
+          return bytes([b[0] ^ 0x02]) + b[1:3] + b"\xff\xfe" + b[3:]
+
+
+      def link_addresses(pcap):
+          """Every MAC and IPv6 interface identifier in the capture's Ethernet, ARP and IPv6
+          headers and in its neighbour discovery, as (field, hex) pairs."""
+          seen = set()
+          for frame in pcap_frames(pcap):
+              seen |= {("ethernet", frame[0:6].hex()), ("ethernet", frame[6:12].hex())}
+              ethertype, = struct.unpack(">H", frame[12:14])
+              if ethertype == 0x0806:
+                  arp = frame[14:]
+                  seen |= {("arp", arp[8:14].hex()), ("arp", arp[18:24].hex())}
+              elif ethertype == 0x86DD:
+                  ip = frame[14:]
+                  seen |= {("ipv6 iid", ip[16:24].hex()), ("ipv6 iid", ip[32:40].hex())}
+                  if ip[6] != 58:
+                      continue
+                  icmp = ip[40:]
+                  # Where the options start, per message: router solicitation and advertisement,
+                  # then neighbour solicitation and advertisement, which also name a target address.
+                  start = {133: 8, 134: 16, 135: 24, 136: 24}.get(icmp[0])
+                  if start is None:
+                      continue
+                  if start == 24:
+                      seen.add(("ipv6 iid", icmp[16:24].hex()))
+                  i = start
+                  while i + 8 <= len(icmp) and icmp[i + 1]:
+                      if icmp[i] in (1, 2):  # source/target link-layer address
+                          seen.add(("ndp lladdr", icmp[i + 2:i + 8].hex()))
+                      i += icmp[i + 1] * 8
+          return seen
+
+
       def captured(ssid):
-          path = f"/run/test-wifi/dhcp-{NETWORKS[ssid]['iface']}.pcap"
+          path = f"/run/test-wifi/link-{NETWORKS[ssid]['iface']}.pcap"
           return base64.b64decode(machine.succeed(f"base64 -w0 {path}"))
 
 
@@ -391,6 +432,22 @@ nixpkgs.lib.nixos.runTest {
               shared = (test_ids[key] & other_ids[key]) - ignore
               assert not shared, (key, shared)
           print({ssid: ids for ssid, (ids, _, _) in seen.items()})
+
+      with subtest("the permanent MAC is in none of its ARP or neighbour discovery either"):
+          for ssid, mac in (("TestNet", test_mac), ("OtherNet", other_mac)):
+              seen = link_addresses(captured(ssid))
+              fields = {}
+              for field, value in seen:
+                  fields.setdefault(field, set()).add(value)
+              print(ssid, fields)
+              # The control: the MAC the node uses on this network is where it has to be -- the
+              # sender of its ARP and of its neighbour discovery -- so these fields are read right.
+              own = mac.replace(":", "")
+              assert own in fields.get("arp", set()), (ssid, fields)
+              assert own in fields.get("ndp lladdr", set()), (ssid, fields)
+              leaks = {(f, v) for f, v in seen if v in (perm.replace(":", ""), eui64(perm).hex())}
+              assert not leaks, (ssid, leaks)
+
     '' + lib.optionalString sweeps ''
 
       with subtest("detected-devices sweeps from the permanent address without transmitting"):
