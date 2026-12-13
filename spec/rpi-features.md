@@ -9,6 +9,16 @@
 * bluetooth enabled
 * journal max size = 256M
 
+### Checked requirements
+
+* these kernel modules have to be loaded:
+    * [](./features/rpi/required-modules.txt)
+* these firmware files have to be present in the firmware directory:
+    * [](./features/rpi/required-firmware.txt)
+* device tree:
+    * node exists, enabled, its compatible list contains the given string
+    * [](./features/rpi/required-device-tree.txt)
+
 ## Wifi
 
 * [](./features/wifi.md)

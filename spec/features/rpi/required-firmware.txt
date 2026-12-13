@@ -1,0 +1,9 @@
+# Wi-Fi (brcmfmac): board-specific name first, generic fallback
+brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.bin brcm/brcmfmac43455-sdio.bin
+brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.clm_blob brcm/brcmfmac43455-sdio.clm_blob
+brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.txt brcm/brcmfmac43455-sdio.txt
+# Bluetooth (btbcm)
+brcm/BCM4345C0.hcd
+# Wi-Fi regulatory database (cfg80211)
+regulatory.db
+regulatory.db.p7s
