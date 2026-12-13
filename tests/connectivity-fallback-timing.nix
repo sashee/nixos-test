@@ -2,21 +2,29 @@
 
 # Concept test: run the module's PRODUCTION timer constants (bootGrace=5min,
 # setupTimeout=10min -- deliberately NOT overridden here) in seconds of wall time
-# via QEMU icount. `-icount shift=auto,sleep=off` derives the guest clock from
-# executed instructions and, whenever the guest is idle, warps the virtual clock
-# to the next timer deadline instead of sleeping in real time. Monotonic timers
-# (OnBootSec, systemd-run --on-active) -- which no wall-clock trick can reach --
-# fire at their real deadlines almost for free. TCG-only (no KVM), so busy phases
-# (boot) run slow; the payoff is that idle waits cost nothing.
+# via QEMU icount. `-icount shift=0,sleep=off` derives the guest clock from
+# executed instructions (1 ns each) and, whenever the guest is idle, warps the
+# virtual clock to the next timer deadline instead of sleeping in real time.
+# Monotonic timers (OnBootSec, systemd-run --on-active) -- which no wall-clock trick
+# can reach -- fire at their real deadlines almost for free. TCG-only (no KVM), so
+# busy phases (boot) run slow in wall time; the payoff is that idle waits cost nothing.
+#
+# The shift is FIXED, not `auto`. `auto` retunes it so busy virtual time tracks wall
+# time, which makes the guest's view of its own boot as slow as the host's emulation:
+# the real rpi config then took 720 virtual seconds to reach multi-user on x86, the
+# check fired mid-boot at 300s, was starved past its TimeoutStartSec and killed, and
+# the test failed for reasons of host speed alone. With shift=0 the same boot is ~40
+# virtual seconds on any host -- a ~1 GHz guest, still slower than the Pi -- so the
+# virtual timeline is a function of the instructions executed, not of the runner.
 #
 # Timing-sensitive scripting rule: ANY idle gap between driver commands warps the
 # clock, potentially past the next boundary (the +15min safety reboot). So the
 # script synchronizes with guest-side blocking sleeps and compound one-liners,
 # and never polls across a boundary.
 #
-# machineModule is the system under test: the aarch64 variant passes the REAL rpi config
-# (hosts/rpi5 on the Pi kernel), so the production constants run against the deployed
-# stack. `rtcOption` is a parameter rather than a literal because this node must own the
+# machineModule is the system under test: both variants pass the REAL rpi config (hosts/rpi5
+# on the Pi kernel for aarch64, on the stock kernel for x86), so the production constants
+# run against the deployed stack. `rtcOption` is a parameter rather than a literal because this node must own the
 # ONLY -rtc flag on the QEMU command line: it needs `clock=vm` (so the RTC follows the
 # virtual clock), and virtualisation.qemu.options is a list, so a node that also picked up
 # the shared `-rtc base=...` helper would emit two -rtc options whose merge order is
@@ -28,8 +36,8 @@
 # reason (see flake.nix) -- worth remembering before adding another polling unit to the
 # node.
 let
-  # The setup script drives the radio through nmcli; here there is no radio and no
-  # NetworkManager (see below), so nmcli just logs and succeeds.
+  # The setup script drives the radio through nmcli; here there is no radio and
+  # NetworkManager never starts (see below), so nmcli just logs and succeeds.
   fakeNmcli = pkgs.writeShellScriptBin "nmcli" ''
     echo "nmcli $*" >> /tmp/nmcli.log
     exit 0
@@ -57,13 +65,11 @@ nixpkgs.lib.nixos.runTest {
     imports = [ machineModule ];
 
     networking.hostName = "nixos-rpi5";
-    # Present, as the module requires, but never started: its periodic work (DHCP,
-    # connectivity checks) would keep waking the guest and defeat the icount warp. The
-    # module only orders After= it, so leaving it unwanted cannot hold anything up.
-    networking.networkmanager.enable = true;
+    # NetworkManager is enabled by the host config but never started here: its periodic
+    # work (DHCP, connectivity checks) would keep waking the guest and defeat the icount
+    # warp. The module only orders After= it, so leaving it unwanted cannot hold anything up.
     systemd.services.NetworkManager.wantedBy = lib.mkForce [ ];
     systemd.services.NetworkManager-wait-online.wantedBy = lib.mkForce [ ];
-    networking.modemmanager.enable = false;
 
     common.connectivityFallback = {
       enable = true;
@@ -87,7 +93,7 @@ nixpkgs.lib.nixos.runTest {
       # keys win over earlier ones).
       "-machine accel=tcg"
       # Guest clock from instruction count; warp over idle instead of sleeping.
-      "-icount shift=auto,sleep=off"
+      "-icount shift=0,sleep=off"
       # RTC follows the virtual clock; base per repo convention (see testRtcBase). Supplied
       # by the caller so this stays the only -rtc on the command line (see header).
       rtcOption
@@ -114,13 +120,9 @@ nixpkgs.lib.nixos.runTest {
         # Raising either association option eats that margin. The next boundary is the
         # safety-net reboot at ~950s, so there is ample room above.
         #
-        # That target only bites on boots that reach multi-user before ~380s. Above it the
-        # awk clamps to `sleep 1` and the driver simply reads state after boot, which is
-        # the regime the x86 variant is actually in (387s boot measured) -- so the 380 is
-        # inert there and the arithmetic above did not apply to the numbers quoted further
-        # down. Both assertions still hold either way; the number is worth leaving as the
-        # documented deadline rather than tuning, since it is what makes the fast-boot case
-        # synchronize instead of warping past the boundary.
+        # The awk clamps to `sleep 1` on a boot that reaches multi-user after ~380s; with
+        # the fixed shift the x86 variant gets there at ~40s, so the sleep is what carries
+        # the driver across the check here.
         out = machine.succeed(
             "sleep \"$(awk '{d=380-$1; print (d<1)?1:d}' /proc/uptime)\"; "
             "systemctl is-active connectivity-fallback-setup.service || true; "
@@ -168,14 +170,13 @@ nixpkgs.lib.nixos.runTest {
             f"boot reached multi-user at guest uptime {boot_uptime:.0f}s; "
             f"then ~{virtual:.0f}s virtual took {wall:.0f}s wall"
         )
-        # The span the ratio below is computed over. A slow boot does not fail this test --
-        # the check still fires at its real 300s deadline and the awk sleep clamps to 1s --
-        # but every virtual second spent booting is one the driver never gets to watch the
-        # warp over, so `virtual` shrinks and the ratio quietly measures less and less. At
-        # some point it measures nothing while still passing. Assert the span explicitly so
-        # that degradation fails loudly instead. Half of setupTimeout is the floor; measured
-        # 529s on x86 (387s boot). If the aarch64 variant trips this, the answer is a faster
-        # node (memory/vCPUs), not a lower floor.
+        # The span the ratio below is computed over. Every virtual second spent booting is
+        # one the driver never gets to watch the warp over, so a long boot shrinks `virtual`
+        # and the ratio quietly measures less and less. Assert the span explicitly so that
+        # degradation fails loudly instead. Half of setupTimeout is the floor; measured 912s
+        # on x86 (40s boot). With the fixed shift a boot only gets longer by executing more
+        # instructions, so if this trips, look at what the boot started doing -- do not
+        # lower the floor.
         assert virtual >= 300, (
             f"only {virtual:.0f}s of virtual span left after a {boot_uptime:.0f}s boot; "
             "the icount warp is barely being measured"
@@ -188,7 +189,7 @@ nixpkgs.lib.nixos.runTest {
         # went to 99% once the production check loop lengthened the virtual span -- i.e.
         # it was one slow runner away from flaking while measuring nothing the ratio does
         # not measure better. The ratio also scales on its own if the sampling window
-        # grows. Observed here: 0.48.
+        # grows. Observed on x86: 0.24.
         ratio = wall / virtual
         assert ratio < 0.75, (
             f"warp too slow: {wall:.0f}s wall for {virtual:.0f}s virtual (ratio {ratio:.2f})"

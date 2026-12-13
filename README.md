@@ -889,8 +889,8 @@ their subject (the brcm firmware, the booted DTB) only exists in the image `mkRp
 builds, so `hosts/rpi5/hardware-checks.nix` is composed there and nowhere else.
 
 This set is also where the host-independent x86 checks live — `monitoring-platform*`,
-`monitoring-nix-gc`, `monitoring-iroh-ssh` and `connectivity-fallback-timing`, under
-unprefixed names because none of them runs on the rpi5 node. They are here because
+`monitoring-nix-gc` and `monitoring-iroh-ssh`, under unprefixed names because none of
+them runs on the rpi5 node. They are here because
 the Pi is the host that deploys their subject and this is the leg that already has
 KVM; each has an aarch64 twin in `lib.checkSets.rpi5`.
 
