@@ -1,0 +1,23 @@
+# SD card (root)
+/soc@107c000000/mmc@fff000 brcm,bcm2712-sdhci
+# watchdog
+/soc@107c000000/watchdog@7d200000 brcm,bcm2712-pm
+# debug console
+/soc@107c000000/serial@7d001000 arm,pl011
+# Wi-Fi
+/axi/mmc@1100000 brcm,bcm2712-sdhci
+/axi/mmc@1100000/wifi@1 brcm,bcm4329-fmac
+# RP1 and its USB (inverter/BMS adapters)
+/axi/pcie@1000120000 brcm,bcm2712-pcie
+/axi/pcie@1000120000/rp1/usb@200000 snps,dwc3
+/axi/pcie@1000120000/rp1/usb@300000 snps,dwc3
+/soc@107c000000/avs-monitor@7d542000/thermal brcm,bcm2711-thermal
+# ADC, RTC
+/axi/pcie@1000120000/rp1/adc@c8000 raspberrypi,rp1-adc
+/soc@107c000000/rpi_rtc raspberrypi,rpi-rtc
+# Bluetooth
+/soc@107c000000/serial@7d50c000 brcm,bcm7271-uart
+/soc@107c000000/serial@7d50c000/bluetooth brcm,bcm43438-bt
+# firmware interface (clocks, CPU frequency, undervoltage sensor, RTC)
+/soc@107c000000/firmware raspberrypi,bcm2835-firmware
+/soc@107c000000/mailbox@7c013880 brcm,bcm2835-mbox
