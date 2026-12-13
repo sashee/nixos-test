@@ -827,7 +827,8 @@
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiConnectivitySystemModule;
       };
-      # Wifi power save on the REAL rpi config, through the deployed iwd. The fallback check's
+      # spec/features/wifi.md (power save, per-network MAC, scans, DHCP identity) on the REAL rpi
+      # config, through the deployed NetworkManager. The fallback check's
       # deadline is pushed out because the node sits unassociated until the test AP is up and
       # again on purpose mid-test -- at the production bootGrace under TCG that can be long
       # enough to raise the setup AP on the very radio under test.

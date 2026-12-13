@@ -38,8 +38,7 @@
 # deployed stack -- dnscrypt, the doh egress rules, the default-deny firewall -- is live
 # while the check runs. That matters beyond fidelity: with the firewall managed, the setup
 # script inserts its runtime nixos-fw openings, so the first subtest exercises that path
-# too. The x86 variant has no real image (aarch64-only) and uses a minimal
-# module+firewall node.
+# too. The x86 variant boots the same rpi config on x86 nixpkgs.
 let
   queue = "/run/fake-iw-queue";
 
@@ -79,13 +78,13 @@ nixpkgs.lib.nixos.runTest {
     imports = [ machineModule ];
 
     networking.hostName = "nixos-rpi5";
-    networking.wireless.iwd.enable = true;
 
     common.connectivityFallback = {
       enable = true;
-      # Only the check's own view of the radio is faked. iwd is real and running; the
-      # setup script's iwctl calls are expected to fail on a node with no radio, which
-      # is why "not inactive" is what the assertions look for below.
+      # Only the check's own view of the radio is faked. NetworkManager (from the host
+      # config) is real and running; the setup script's `nmcli connection up` is expected
+      # to fail on a node with no radio, which is why "not inactive" is what the
+      # assertions look for below.
       tools.iw = lib.mkForce fakeIw;
       association = { inherit samples; inherit intervalSeconds; };
       # The check is driven by hand here, so keep the boot timer far away, and keep the

@@ -22,7 +22,8 @@ let
       printf 'phy#0\n\tInterface wlan0\n\t\tifindex 3\n\t\ttype managed\n'
       exit 0
     fi
-    if [[ "$2" == "wlan0" && "$3" == "scan" ]]; then
+    # Only a passive sweep answers: an active one would probe from the host's own address.
+    if [[ "$2" == "wlan0" && "$3" == "scan" && "''${4:-}" == "passive" && -z "''${5:-}" ]]; then
       cat <<'SCAN'
     BSS 08:3f:bc:ea:39:41(on wlan0) -- associated
     	last seen: 23960.665s [boottime]
@@ -372,8 +373,8 @@ nixpkgs.lib.nixos.runTest {
         body = scan[0]["body"]
         assert body["ran"] is True, body
         assert body["skipped_reason"] is None, body
-        # Always a real sweep: under iwd the kernel BSS cache holds only the associated BSS.
-        assert body["passive"] is False, body
+        # A real, passive sweep: the fake iw answers nothing else.
+        assert body["passive"] is True, body
         assert body["bss_count"] == 3, body
         assert body["duration_ms"] is not None, body
 

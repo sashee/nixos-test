@@ -28,8 +28,10 @@
 # reason (see flake.nix) -- worth remembering before adding another polling unit to the
 # node.
 let
-  fakeIwctl = pkgs.writeShellScriptBin "iwctl" ''
-    echo "iwctl $*" >> /tmp/iwctl.log
+  # The setup script drives the radio through nmcli; here there is no radio and no
+  # NetworkManager (see below), so nmcli just logs and succeeds.
+  fakeNmcli = pkgs.writeShellScriptBin "nmcli" ''
+    echo "nmcli $*" >> /tmp/nmcli.log
     exit 0
   '';
   # `link` must answer "Not connected." explicitly rather than staying silent. The check
@@ -55,8 +57,13 @@ nixpkgs.lib.nixos.runTest {
     imports = [ machineModule ];
 
     networking.hostName = "nixos-rpi5";
-    networking.wireless.iwd.enable = true;
-    systemd.services.iwd.wantedBy = lib.mkForce [ ];
+    # Present, as the module requires, but never started: its periodic work (DHCP,
+    # connectivity checks) would keep waking the guest and defeat the icount warp. The
+    # module only orders After= it, so leaving it unwanted cannot hold anything up.
+    networking.networkmanager.enable = true;
+    systemd.services.NetworkManager.wantedBy = lib.mkForce [ ];
+    systemd.services.NetworkManager-wait-online.wantedBy = lib.mkForce [ ];
+    networking.modemmanager.enable = false;
 
     common.connectivityFallback = {
       enable = true;
@@ -71,7 +78,7 @@ nixpkgs.lib.nixos.runTest {
       # never enter setup mode. TimeoutStartSec is derived from the same two options,
       # so this is the test that the derivation leaves usable headroom.
       interface = "eth1";
-      tools.iwd = fakeIwctl;
+      tools.networkmanager = fakeNmcli;
       tools.iw = fakeIw;
     };
 

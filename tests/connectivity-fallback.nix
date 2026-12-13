@@ -2,8 +2,8 @@
 
 # The whole setup-helper story on a REAL radio stack (mac80211_hwsim), nothing
 # mocked at all: the check reads association state straight from the kernel, and
-# hwsim gives us a real one. The machine runs the real iwd; the module's
-# generated .ap profile must actually start a WPA2 AP. A "phone" lives in a
+# hwsim gives us a real one. The machine runs the host's real NetworkManager; the
+# module's AP profile must actually start a WPA2 AP. A "phone" lives in a
 # network namespace holding the second hwsim radio AND one end of a veth pair:
 #   * over the veth ("the LAN") it plays a wired neighbor for the station-mode
 #     firewall checks: with the default-deny firewall module active, the AP
@@ -14,31 +14,33 @@
 #     passphrase == SSID, gets a DHCP lease through the firewall accepts, walks
 #     captive DNS -> redirect -> portal, and submits home-wifi credentials.
 # Reboots are real (portal submit and the setupTimeout safety net both
-# power-cycle the VM); /var/lib/iwd sits on a persistent disk so credentials
-# survive like on an SD card. Across three boots this covers: provisioning,
-# psk persistence + iwd auto-joining the submitted network (check passes, setup
-# never re-enters), the natural OnBootSec timer in both the associated no-op and
-# the unassociated self-heal directions, and the real safety-net reboot.
+# power-cycle the VM), and the VM's root disk persists across them, so the saved
+# NetworkManager profile survives like on an SD card. Across three boots this
+# covers: provisioning, profile persistence + NetworkManager auto-joining the
+# submitted network (check passes, setup never re-enters), the natural OnBootSec
+# timer in both the associated no-op and the unassociated self-heal directions,
+# and the real safety-net reboot.
 #
 # Slow-boot proofing (a KVM-less CI runner boots this under TCG, where
 # multi-user can take longer than bootGrace): the check timer is never disarmed
 # and the driver never races it. Everything the check's outcome depends on is
-# guest-side and ordered ahead of the timer (the boot-time home-router unit, the
-# test-wait-associated gate for the provisioned boot, and the module's own
-# After=iwd/nftables), so the timer may fire before the driver gets a single
-# command in and every phase still holds.
+# guest-side and ordered ahead of the timer (the boot-time radio and home-router
+# units, the test-wait-associated gate for the provisioned boot, and the module's
+# own After=NetworkManager/nftables), so the timer may fire before the driver gets
+# a single command in and every phase still holds.
 #
 # bootGrace/setupTimeout are shortened here (KVM, interactive choreography);
 # the PRODUCTION timer constants are covered by connectivity-fallback-timing.nix
-# (icount time-warp). hwsim cannot model brcmfmac firmware quirks (pinned
-# channel / DisableHT); those remain hardware-validated.
+# (icount time-warp). hwsim cannot model brcmfmac firmware quirks (the pinned
+# channel and 20MHz width it needs): the test checks the AP really runs on them,
+# but whether the firmware accepts them remains hardware-validated.
 #
 # machineModule picks the system under test: the aarch64 variant passes the REAL
 # rpi system config (rpiSystemModule, i.e. hosts/rpi5 on the exact Pi kernel,
 # which ships mac80211_hwsim -- verified 6.18.34, 2026-07-14) with only
 # auto-upgrade/monitoring disabled, so the whole deployed stack (doh egress
-# firewall, dnscrypt, iroh-ssh) is live during the flow. The x86 variant has no
-# real image (aarch64-only), so it uses a minimal module+firewall node instead.
+# firewall, dnscrypt, iroh-ssh) is live during the flow. The x86 variant boots the
+# same rpi config on x86 nixpkgs.
 let
   ssid = "nixos-rpi5-setup";
   homePsk = "homenet12345";
@@ -64,6 +66,11 @@ let
 
   # udhcpc action script for the phone (runs inside the netns): configure the
   # interface from the lease and record the offered options for assertions.
+  # Where the portal's profile for the submitted network lands (nmcli names the file
+  # after the profile), and the boot-#3 marker; both on the persistent root disk.
+  homeProfile = "/etc/NetworkManager/system-connections/HomeNet.nmconnection";
+  noHomeRouter = "/var/lib/test-fallback/no-home-router";
+
   udhcpcScript = pkgs.writeShellScript "phone-udhcpc-script" ''
     # $ip/$mask/$router/$dns/$interface come from udhcpc's lease environment.
     IP=${pkgs.iproute2}/bin/ip
@@ -81,56 +88,77 @@ nixpkgs.lib.nixos.runTest {
   hostPkgs = pkgs;
 
   nodes.machine = { config, lib, pkgs, ... }: {
-    imports = [ machineModule ];
+    imports = [ machineModule ./nm-wifi-node.nix ];
 
     networking.hostName = "nixos-rpi5";
 
-    # Three virtual radios: phy0/wlan0 stays with the machine's iwd; phy1/wlan1
-    # goes to the "phone" netns (test script); phy2/wlan2 goes to the "home"
-    # netns (home-router unit below) so the home wifi exists on every boot.
+    # Three virtual radios: phy0/wlan0 stays with the machine's NetworkManager;
+    # phy1/wlan1 goes to the "phone" netns and phy2/wlan2 to the "home" netns.
     boot.kernelModules = [ "mac80211_hwsim" ];
     boot.extraModprobeConfig = "options mac80211_hwsim radios=3";
+
+    # On every boot, ahead of NetworkManager and its wpa_supplicant: the phone's and
+    # the home router's radios leave the machine's namespace before NetworkManager
+    # can claim them (moving a radio is a wlan "remove" uevent, which nixpkgs' udev
+    # rule answers by restarting wpa_supplicant -- mid-setup-mode, that would take
+    # the AP down), and the phone gets its LAN: a veth pair into its netns, so it
+    # can also probe the machine like a wired neighbor (192.168.99.1 = machine,
+    # .2 = phone). NetworkManager's udev rules leave veth devices unmanaged.
+    systemd.services.test-radios = {
+      wantedBy = [ "multi-user.target" ];
+      before = [ "NetworkManager.service" "wpa_supplicant.service" ];
+      path = [ pkgs.iproute2 pkgs.iw pkgs.coreutils ];
+      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+      script = ''
+        while [ ! -e /sys/class/net/wlan2 ]; do sleep 0.2; done
+        ip netns add phone
+        iw phy "$(cat /sys/class/net/wlan1/phy80211/name)" set netns name phone
+        ip netns exec phone ip link set wlan1 up
+        ip link add lan0 type veth peer name lan1
+        ip link set lan1 netns phone
+        ip addr replace 192.168.99.1/24 dev lan0
+        ip link set lan0 up
+        ip netns exec phone ip addr replace 192.168.99.2/24 dev lan1
+        ip netns exec phone ip link set lan1 up
+        ip netns add home
+        iw phy "$(cat /sys/class/net/wlan2/phy80211/name)" set netns name home
+        ip netns exec home ip link set wlan2 up
+        ip netns exec home ip addr replace 192.168.77.1/24 dev wlan2
+      '';
+    };
 
     # The home wifi network, brought up at BOOT from inside the guest (not by the
     # test driver): on a slow (TCG) boot the check timer can fire before the
     # driver gets a single command in, so anything the check's outcome depends on
     # must be ready guest-side, ordered ahead of the timer. Boot #1: beacons but
     # the machine has no credentials yet -> unassociated. Boot #2: the machine
-    # joins with the portal-written psk -> associated. Boot #3: the driver plants
+    # joins with the portal-saved profile -> associated. Boot #3: the driver plants
     # the marker on the persistent disk during boot #2 -> no home wifi at all.
     systemd.services.home-router = {
       wantedBy = [ "multi-user.target" ];
-      unitConfig.ConditionPathExists = "!/var/lib/iwd/test-no-home-router";
-      path = [ pkgs.iproute2 pkgs.iw pkgs.coreutils ];
+      requires = [ "test-radios.service" ];
+      after = [ "test-radios.service" ];
+      unitConfig.ConditionPathExists = "!${noHomeRouter}";
       serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
       script = ''
-        while [ ! -e /sys/class/net/wlan2 ]; do sleep 0.2; done
-        ip netns add home
-        phy="$(cat /sys/class/net/wlan2/phy80211/name)"
-        iw phy "$phy" set netns name home
-        ip netns exec home ip link set wlan2 up
-        ip netns exec home ip addr replace 192.168.77.1/24 dev wlan2
-        ${pkgs.systemd}/bin/systemd-run --unit=home-ap ip netns exec home \
+        ${pkgs.systemd}/bin/systemd-run --unit=home-ap ${pkgs.iproute2}/bin/ip netns exec home \
           ${pkgs.hostapd}/bin/hostapd ${hostapdConf}
-        ${pkgs.systemd}/bin/systemd-run --unit=home-dhcp ip netns exec home \
+        ${pkgs.systemd}/bin/systemd-run --unit=home-dhcp ${pkgs.iproute2}/bin/ip netns exec home \
           ${pkgs.dnsmasq}/bin/dnsmasq -k --conf-file=/dev/null --port=0 \
           --interface=wlan2 --bind-interfaces \
           --dhcp-leasefile=/tmp/home-dnsmasq.leases \
           --dhcp-range=192.168.77.10,192.168.77.50,255.255.255.0,1h
       '';
     };
-    # Boot #2 determinism: "home router up" is not "machine associated" -- iwd
-    # still has to scan and join after boot. When this boot is expected to come up
+    # Boot #2 determinism: "home router up" is not "machine associated" --
+    # NetworkManager still has to scan and join after boot. When this boot is expected to come up
     # provisioned (psk present, no boot-#3 marker), hold the check timer until
     # wlan0 really is on HomeNet; bounded so a genuine regression fails the
     # association assertion instead of hanging the boot. Skipped on boot #1 (no
-    # psk) and boot #3 (marker), where being unassociated is the point.
+    # profile) and boot #3 (marker), where being unassociated is the point.
     systemd.services.test-wait-associated = {
       wantedBy = [ "multi-user.target" ];
-      unitConfig = {
-        ConditionPathExists = [ "/var/lib/iwd/HomeNet.psk" "!/var/lib/iwd/test-no-home-router" ];
-        RequiresMountsFor = [ "/var/lib/iwd" ];
-      };
+      unitConfig.ConditionPathExists = [ homeProfile "!${noHomeRouter}" ];
       path = [ pkgs.iw pkgs.gnugrep pkgs.coreutils ];
       serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
       script = ''
@@ -149,11 +177,6 @@ nixpkgs.lib.nixos.runTest {
       "test-wait-associated.service"
     ];
 
-    # DHCP on wlan0 after joining is dhcpcd's job (networking.useDHCP default),
-    # exactly as on the real Pi -- no iwd EnableNetworkConfiguration here, which
-    # would add a second, racing DHCP client.
-    networking.wireless.iwd.enable = true;
-
     common.connectivityFallback = {
       enable = true;
       # Shortened (see header); safe on slow boots because nothing driver-side
@@ -164,46 +187,22 @@ nixpkgs.lib.nixos.runTest {
       setupTimeout = "5min";
     };
 
-    # Test VMs have tmpfs roots; keep iwd's state (the portal-written
-    # credentials) on a real disk so it survives the reboots like on the Pi.
-    virtualisation.emptyDiskImages = [ { size = 32; driveConfig.deviceExtraOpts.serial = "iwdstate"; } ];
-    virtualisation.fileSystems."/var/lib/iwd" = {
-      device = "/dev/disk/by-id/virtio-iwdstate";
-      fsType = "ext4";
-      autoFormat = true;
-    };
-
     environment.systemPackages = [ pkgs.curl pkgs.dnsutils ];
     system.stateVersion = stateVersion;
   };
 
   testScript = ''
+    import re
+
+
     def phone(cmd):
         return machine.succeed(f"ip netns exec phone {cmd}")
 
 
-    def make_phone_ns():
-        machine.succeed("ip netns add phone")
-        machine.succeed(
-            'phy="$(cat /sys/class/net/wlan1/phy80211/name)"; '
-            'iw phy "$phy" set netns name phone'
-        )
-        # Moving the phy leaves the interface down in the new namespace.
-        machine.succeed("ip netns exec phone ip link set wlan1 up")
-        # The LAN: a veth pair into the netns, so the phone can also probe the
-        # machine like a wired neighbor (192.168.99.1 = machine, .2 = phone).
-        machine.succeed("ip link add lan0 type veth peer name lan1")
-        machine.succeed("ip link set lan1 netns phone")
-        machine.succeed("ip addr replace 192.168.99.1/24 dev lan0 && ip link set lan0 up")
-        phone("ip addr replace 192.168.99.2/24 dev lan1")
-        phone("ip link set lan1 up")
-
-
     machine.start()
     machine.wait_for_unit("multi-user.target")
-    machine.wait_for_unit("iwd.service")
-    machine.wait_until_succeeds("test -e /sys/class/net/wlan1")
-    make_phone_ns()
+    machine.wait_for_unit("NetworkManager.service")
+    machine.wait_for_unit("test-radios.service")
 
     with subtest("sanity: the LAN veth carries traffic (phone reachable from machine)"):
         machine.succeed(
@@ -228,16 +227,20 @@ nixpkgs.lib.nixos.runTest {
         rules = machine.succeed("nft list chain inet nixos-fw input-allow")
         assert 'iifname "wlan0" udp dport { 53, 67 } accept' in rules, rules
         assert 'iifname "wlan0" tcp dport { 53, 80 } accept' in rules, rules
-        # iwd really beacons: the phone's radio sees the setup SSID.
+        # NetworkManager really beacons: the phone's radio sees the setup SSID.
         machine.wait_until_succeeds(
             "ip netns exec phone iw dev wlan1 scan | grep -q 'SSID: ${ssid}'"
         )
 
-    with subtest("AP profile pins the SSID/channel/width the firmware needs"):
-        prof = "/var/lib/iwd/ap/${ssid}.ap"
-        machine.succeed(f"grep -qx 'Passphrase=${ssid}' {prof}")
-        machine.succeed(f"grep -qx 'Channel=6' {prof}")
-        machine.succeed(f"grep -qx 'DisableHT=true' {prof}")
+    with subtest("the AP runs on the channel and width the brcmfmac firmware accepts"):
+        # Read from the radio, not the profile: what the kernel reports is what the
+        # firmware would be asked for. 40MHz is what it rejected under iwd.
+        info = machine.succeed("iw dev wlan0 info")
+        assert "type AP" in info, info
+        assert "ssid ${ssid}" in info, info
+        assert re.search(r"channel 6 \(2437 MHz\), width: 20 MHz", info), info
+        # An in-memory profile: the reboot that ends the session takes it away.
+        machine.succeed("test -e /run/NetworkManager/system-connections/${ssid}.nmconnection")
 
     with subtest("phone associates with passphrase == SSID and gets a DHCP lease"):
         phone("${pkgs.wpa_supplicant}/bin/wpa_supplicant -B -i wlan1 -c ${wpaConf}")
@@ -284,7 +287,7 @@ nixpkgs.lib.nixos.runTest {
             "curl -s -o /dev/null -w '%{http_code}' -X POST --data 'ssid=Valid&psk=short' "
             "http://10.42.0.1/submit | grep -qx 400"
         )
-        machine.succeed("! test -e /var/lib/iwd/Valid.psk")
+        machine.fail("nmcli connection show Valid")
 
     with subtest("phone submits the home network; machine reboots for real"):
         phone(
@@ -293,27 +296,29 @@ nixpkgs.lib.nixos.runTest {
         )
         machine.wait_for_shutdown()
 
-    with subtest("boot #2: portal-written psk persisted for iwd"):
+    with subtest("boot #2: the portal's profile persisted, and the AP's did not"):
         machine.start()
         machine.wait_for_unit("multi-user.target")
-        machine.succeed("grep -qx 'Passphrase=${homePsk}' /var/lib/iwd/HomeNet.psk")
-        machine.succeed('[ "$(stat -c %a /var/lib/iwd/HomeNet.psk)" = 600 ]')
+        machine.wait_for_unit("NetworkManager.service")
+        machine.succeed('[ "$(stat -c %a ${homeProfile})" = 600 ]')
+        fields = machine.succeed(
+            "nmcli -s -g 802-11-wireless.ssid,802-11-wireless-security.psk,connection.autoconnect "
+            "connection show HomeNet"
+        ).split()
+        assert fields == ["HomeNet", "${homePsk}", "yes"], fields
+        machine.fail("nmcli connection show ${ssid}")
 
     with subtest("boot #2: the boot-time home router is up"):
         machine.wait_for_unit("home-router.service")
         machine.wait_for_unit("home-ap.service")
-        machine.wait_until_succeeds("test -e /sys/class/net/wlan1")
-        make_phone_ns()
 
-    with subtest("boot #2: iwd auto-joins HomeNet with the provisioned psk"):
+    with subtest("boot #2: NetworkManager auto-joins HomeNet with the provisioned profile"):
         machine.wait_until_succeeds(
             "iw dev wlan0 link | grep -q 'SSID: HomeNet'", timeout=120
         )
-        # Association is not a lease: this waits out carrier pickup + DHCP + ACD.
-        # Under TCG dhcpcd can sit on wlan0's carrier long after iwd reports
-        # connected (65s observed in CI, while udev's event backlog from
-        # late-probing devices drained), then leases normally in a few seconds.
-        # Same wait costs ~10s on the KVM/x86 variant.
+        # Association is not a lease: this waits out DHCP. Generous for TCG, where
+        # the old dhcpcd stack sat on wlan0's carrier for 65s after association
+        # (CI, while udev's event backlog from late-probing devices drained).
         machine.wait_until_succeeds(
             "ip -4 -o addr show wlan0 | grep -q 192.168.77.", timeout=180
         )
@@ -363,7 +368,7 @@ nixpkgs.lib.nixos.runTest {
 
     with subtest("boot #2: home wifi dies -> setup re-opens the firewall; safety net reboots"):
         # Plant the marker (persistent disk) so boot #3 has no home wifi either.
-        machine.succeed("touch /var/lib/iwd/test-no-home-router")
+        machine.succeed("install -D /dev/null ${noHomeRouter}")
         # Killing hostapd takes the association itself away, which is exactly the
         # signal the check now reads -- no stand-in service in between.
         machine.succeed("systemctl stop home-ap home-dhcp")
