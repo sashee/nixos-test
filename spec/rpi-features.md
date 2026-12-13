@@ -33,7 +33,7 @@
     * this network is a captive portal and has a webserver
     * opens the ports on the firewall that is needed for its operations
     * this webserver allows selecting a wifi network and providing a password
-    * when an ssid+pw is provided, they are written to a place where iwd can find it and then reboot
+    * when an ssid+pw is provided, they are written to a place where networkmanager can find it and then reboot
 
 ## DNS-over-HTTPS
 
