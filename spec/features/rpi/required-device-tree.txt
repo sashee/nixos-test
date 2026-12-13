@@ -11,7 +11,6 @@
 /axi/pcie@1000120000 brcm,bcm2712-pcie
 /axi/pcie@1000120000/rp1/usb@200000 snps,dwc3
 /axi/pcie@1000120000/rp1/usb@300000 snps,dwc3
-/soc@107c000000/avs-monitor@7d542000/thermal brcm,bcm2711-thermal
 # ADC, RTC
 /axi/pcie@1000120000/rp1/adc@c8000 raspberrypi,rp1-adc
 /soc@107c000000/rpi_rtc raspberrypi,rpi-rtc
@@ -21,3 +20,5 @@
 # firmware interface (clocks, CPU frequency, undervoltage sensor, RTC)
 /soc@107c000000/firmware raspberrypi,bcm2835-firmware
 /soc@107c000000/mailbox@7c013880 brcm,bcm2835-mbox
+# CPU thermal
+/soc@107c000000/avs-monitor@7d542000/thermal brcm,bcm2711-thermal

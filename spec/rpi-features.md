@@ -11,9 +11,9 @@
 
 ### Checked requirements
 
-* these kernel modules have to be loaded:
+* these kernel modules have to be available:
     * [](./features/rpi/required-modules.txt)
-* these firmware files have to be present in the firmware directory:
+* these firmware files have to be present (compressed or not) in the firmware directory:
     * [](./features/rpi/required-firmware.txt)
 * device tree:
     * node exists, enabled, its compatible list contains the given string

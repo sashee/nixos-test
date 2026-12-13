@@ -1,3 +1,6 @@
+# alternatives are separated by whitespace
+# at least 1 has to be present per line
+
 # Wi-Fi (brcmfmac): board-specific name first, generic fallback
 brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.bin brcm/brcmfmac43455-sdio.bin
 brcm/brcmfmac43455-sdio.raspberrypi,5-model-b.clm_blob brcm/brcmfmac43455-sdio.clm_blob
