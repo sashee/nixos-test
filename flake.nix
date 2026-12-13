@@ -897,31 +897,35 @@
         # Four VMs under TCG, with a real reboot and several chrony synchronisations.
         globalTimeout = 2400;
       };
-      # Production timer constants under icount time-warp, on the real rpi config. Composes
-      # rpiNodeBase rather than rpiSystemModule so this node owns the sole -rtc flag (it
-      # needs clock=vm; see rpiNodeBase). irohSsh's failsafe is the one extra thing forced
-      # off: it is wantedBy=multi-user.target with Restart=always and
-      # rechecks every recheckIntervalSeconds=30 once its probe fails, so it would wake the
-      # guest ~30x across the ~950 virtual seconds here and leave no idle gap for the clock
-      # to warp through -- which is the entire mechanism this test measures. iroh-ssh.service
-      # itself needs nothing: ConditionPathExists skips it with no credential.
+      # What the icount timing test turns off on the real rpi config, shared by its aarch64
+      # and x86 twins. Each twin composes its arch's *NodeBase rather than *SystemModule so
+      # the node owns the sole -rtc flag (it needs clock=vm; see rpiNodeBase).
+      #
+      # irohSsh's failsafe is wantedBy=multi-user.target with Restart=always and rechecks
+      # every recheckIntervalSeconds=30 once its probe fails, so it would wake the guest ~30x
+      # across the ~950 virtual seconds here and leave no idle gap for the clock to warp
+      # through -- which is the entire mechanism this test measures. iroh-ssh.service itself
+      # needs nothing: ConditionPathExists skips it with no credential.
+      connectivityFallbackTimingQuiet = { lib, ... }: {
+        common.autoUpgrade.enable = lib.mkForce false;
+        common.monitoring.enable = lib.mkForce false;
+        common.irohSsh.failsafe.enable = lib.mkForce false;
+        # Load-bearing, not belt-and-braces: at the 600s interval hosts/rpi5 deploys, its
+        # OnBootSec elapses inside this test's ~950 virtual seconds. The whole test rests on
+        # the guest being idle between the two boundaries it measures, so a unit that wakes
+        # it up is exactly the thing to keep off this node (see the header note). It read as
+        # belt-and-braces while the interval was 1h and could not fire at all; shortening it
+        # to 10min is what made this line the fix.
+        common.connectivityWatchdog.enable = lib.mkForce false;
+      };
+      # Production timer constants under icount time-warp, on the real rpi config.
       connectivityFallbackTimingTestRpi = import ./tests/connectivity-fallback-timing.nix {
         nixpkgs = nixrpi;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         rtcOption = "-rtc clock=vm,base=$(${pkgsRpi.coreutils}/bin/date -u -d tomorrow +%Y-%m-%dT10:00:00)";
-        machineModule = { lib, ... }: {
-          imports = [ rpiNodeBase ];
-          common.autoUpgrade.enable = lib.mkForce false;
-          common.monitoring.enable = lib.mkForce false;
-          common.irohSsh.failsafe.enable = lib.mkForce false;
-          # Load-bearing, not belt-and-braces: at the 600s interval hosts/rpi5 deploys, its
-          # OnBootSec elapses inside this test's ~950 virtual seconds. The whole test rests on
-          # the guest being idle between the two boundaries it measures, so a unit that wakes
-          # it up is exactly the thing to keep off this node (see the header note). It read as
-          # belt-and-braces while the interval was 1h and could not fire at all; shortening it
-          # to 10min is what made this line the fix.
-          common.connectivityWatchdog.enable = lib.mkForce false;
+        machineModule = { ... }: {
+          imports = [ rpiNodeBase connectivityFallbackTimingQuiet ];
         };
       };
       firewallTestRpi = import ./tests/firewall.nix {
@@ -1368,6 +1372,14 @@
         rpi5-x86-connectivity-fallback-trigger = rpi5X86Test ./tests/connectivity-fallback-trigger.nix {
           machineModule = rpi5X86QuiescedModule;
         };
+        # The x86 twin of connectivityFallbackTimingTestRpi: rpi5X86NodeBase, not
+        # rpi5X86SystemModule, so this node owns the sole -rtc flag (see rpiNodeBase).
+        rpi5-x86-connectivity-fallback-timing = rpi5X86Test ./tests/connectivity-fallback-timing.nix {
+          machineModule = { ... }: {
+            imports = [ rpi5X86NodeBase connectivityFallbackTimingQuiet ];
+          };
+          rtcOption = "-rtc clock=vm,base=$(${pkgs.coreutils}/bin/date -u -d tomorrow +%Y-%m-%dT10:00:00)";
+        };
         rpi5-x86-connectivity-watchdog = rpi5X86Test ./tests/connectivity-watchdog.nix {
           machineModule = rpi5X86LongRunModule;
           inherit dohStamps;
@@ -1386,22 +1398,18 @@
         rpi5X86NixUtilsTests)
       # Host-independent x86 checks that ride this leg, deliberately WITHOUT the rpi5-x86-
       # prefix: a check set is a CI partition, not a namespace, and none of these runs on
-      # the rpi5 node. Re-pointing them at rpi5X86SystemModule would change what they
-      # assert -- connectivity-fallback-timing's premise is TCG determinism and its
-      # `-rtc clock=vm` warp would then meet the rtc_cmos initrd rpi5X86Kernel adds, which
-      # is the very thing rpi5-x86-boot-clock exists to guard.
+      # the rpi5 node.
       #
       # monitoring-nix-gc and monitoring-iroh-ssh are host-input-free module unit tests
       # (tests/monitoring/{nix-gc,iroh-ssh}.nix build their own node and take no host
       # module); anya enables common.monitoring and common.irohSsh too, so they are here
-      # for scheduling, not ownership. connectivity-fallback-timing, monitoring-platform-*,
-      # pw-mgr and media-store do belong to the Pi: it is the only host that deploys any of them.
-      # All of them have an aarch64 twin in the rpi5 set, which evaluates a different nixpkgs;
-      # these are the fast x86 runs.
+      # for scheduling, not ownership. monitoring-platform-*, pw-mgr and media-store do
+      # belong to the Pi: it is the only host that deploys any of them. All of them have an
+      # aarch64 twin in the rpi5 set, which evaluates a different nixpkgs; these are the
+      # fast x86 runs.
       // {
         monitoring-nix-gc = monitoringNixGcTest;
         monitoring-iroh-ssh = monitoringIrohSshTest;
-        connectivity-fallback-timing = connectivityFallbackTimingTest;
       }
       # The upstream flakes' checks with the x86 hosts' nixpkgs, and the apps' instance tests on
       # the rpi5 image, under their aarch64 twins' names. Here for scheduling: iroh-pipe is
@@ -1471,22 +1479,6 @@
           common.irohSsh.enable = false;
         };
         inherit nixpkgs pkgs stateVersion;
-      };
-      # The node for connectivity-fallback-timing. No real image exists for x86 (the deployed
-      # system is aarch64-only), so it runs on this minimal module+firewall node. The firewall
-      # is part of it deliberately: the setup script's runtime nixos-fw openings are only
-      # emitted when the nftables firewall is managed, so without it that path is dead code.
-      # The fallback/trigger/watchdog variants run on the real rpi config, on both arches.
-      connectivityFallbackNode = { ... }: {
-        imports = [ ./modules/connectivity-fallback.nix ./modules/firewall.nix ];
-      };
-      # icount concept test: production timer constants under TCG time-warp. Its aarch64
-      # twin runs the same premise against the real rpi config; this one is the fast x86
-      # run on the minimal node.
-      connectivityFallbackTimingTest = import ./tests/connectivity-fallback-timing.nix {
-        inherit nixpkgs pkgs stateVersion;
-        machineModule = connectivityFallbackNode;
-        rtcOption = "-rtc clock=vm,base=$(${pkgs.coreutils}/bin/date -u -d tomorrow +%Y-%m-%dT10:00:00)";
       };
       # The real anya-feher-laptop host config as a test node (mirrors
       # rpiSystemModule; plain x86, so no kernel neutralization is needed). The RTC

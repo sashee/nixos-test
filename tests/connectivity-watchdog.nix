@@ -27,9 +27,9 @@
 # worth it either: at the warp ratio tests/connectivity-fallback-timing.nix guarantees
 # (< 0.75), warping the production 86400s could cost hours of wall time.
 #
-# machineModule picks the system under test: the aarch64 variant is the real hosts/rpi5
-# config (so dnscrypt, the DoH egress rules and the default-deny firewall are all live),
-# the x86 variant a minimal doh + watchdog node.
+# machineModule picks the system under test: both variants are the real hosts/rpi5 config
+# (so dnscrypt, the DoH egress rules and the default-deny firewall are all live), on the Pi
+# kernel for aarch64 and the stock kernel for x86.
 let
   # Must exceed the worst-case boot time, and by a clear margin. On the boot AFTER a
   # watchdog reboot there is no /run marker, so `since` is the uptime itself -- if the
