@@ -110,10 +110,9 @@ nixpkgs.lib.nixos.runTest {
         # The status queries ride in the same command -- no idle gap to warp through.
         #
         # Probe instant = 300 (OnBootSec) + 50 (the production sampling window:
-        # (association.samples - 1) x association.intervalSeconds) + ~3 (the setup
-        # script's own two sleeps) + margin = 380. Raising either association option
-        # eats that margin. The next boundary is the safety-net reboot at ~955s, so
-        # there is ample room above.
+        # (association.samples - 1) x association.intervalSeconds) + margin = 380.
+        # Raising either association option eats that margin. The next boundary is the
+        # safety-net reboot at ~950s, so there is ample room above.
         #
         # That target only bites on boots that reach multi-user before ~380s. Above it the
         # awk clamps to `sleep 1` and the driver simply reads state after boot, which is
@@ -161,10 +160,10 @@ nixpkgs.lib.nixos.runTest {
         # ~600 further virtual seconds with zero driver interaction.
         machine.wait_for_shutdown()
         wall = time.monotonic() - t0
-        # The safety-net reboot is scheduled (systemd-run --on-active=10min) when the
-        # setup script reaches its last line, ~3s after the check exits -- so derive
-        # the span rather than hardcoding it, since it moves with the sampling loop.
-        virtual = (check_exit + 3 + 600) - boot_uptime
+        # The safety-net reboot is scheduled (systemd-run --on-active=10min) as the
+        # setup script's first step, right after the check exits -- so derive the span
+        # rather than hardcoding it, since it moves with the sampling loop.
+        virtual = (check_exit + 600) - boot_uptime
         machine.log(
             f"boot reached multi-user at guest uptime {boot_uptime:.0f}s; "
             f"then ~{virtual:.0f}s virtual took {wall:.0f}s wall"

@@ -82,9 +82,9 @@ nixpkgs.lib.nixos.runTest {
     common.connectivityFallback = {
       enable = true;
       # Only the check's own view of the radio is faked. NetworkManager (from the host
-      # config) is real and running; the setup script's `nmcli connection up` is expected
-      # to fail on a node with no radio, which is why "not inactive" is what the
-      # assertions look for below.
+      # config) is real and running; the setup script's `nmcli connection up` fails on a
+      # node with no radio, which the first subtest uses to check that a failed session
+      # still arms the safety-net reboot.
       tools.iw = lib.mkForce fakeIw;
       association = { inherit samples; inherit intervalSeconds; };
       # The check is driven by hand here, so keep the boot timer far away, and keep the
@@ -159,14 +159,21 @@ nixpkgs.lib.nixos.runTest {
         window = (${toString samples} - 1) * ${toString intervalSeconds}
         assert elapsed >= window, f"check took only {elapsed}s; the samples were not spaced"
 
-        # Setup mode was genuinely triggered. It cannot succeed on a node with no radio,
-        # so "not inactive" (activating or failed) is the observable signal that the
-        # check handed off rather than silently doing nothing.
+        # Setup mode was genuinely triggered: the check handed off rather than silently
+        # doing nothing. It cannot succeed on a node with no radio -- raising the AP is
+        # where it stops (the trace shows it got that far) -- which makes this the test of
+        # what a failed session leaves behind: the safety-net reboot, armed anyway. The
+        # check runs once per boot, so without it a host whose AP would not come up would
+        # sit with no AP and no way back.
         machine.wait_until_succeeds(
-            "test \"$(systemctl is-active connectivity-fallback-setup.service)\" != inactive",
-            timeout=30,
+            "systemctl is-failed connectivity-fallback-setup.service", timeout=120
         )
-        machine.succeed("systemctl stop connectivity-fallback-setup.service")
+        machine.succeed(
+            "journalctl -u connectivity-fallback-setup.service -o cat "
+            "| grep -q 'nmcli --wait 60 connection up'"
+        )
+        machine.succeed("systemctl is-active connectivity-fallback-reboot.timer")
+        machine.succeed("systemctl stop connectivity-fallback-reboot.timer")
         machine.succeed("systemctl reset-failed connectivity-fallback-setup.service || true")
 
     with subtest("one association anywhere in the window outvotes the rest"):

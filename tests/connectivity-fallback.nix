@@ -64,13 +64,26 @@ let
     rsn_pairwise=CCMP
   '';
 
-  # udhcpc action script for the phone (runs inside the netns): configure the
-  # interface from the lease and record the offered options for assertions.
   # Where the portal's profile for the submitted network lands (nmcli names the file
   # after the profile), and the boot-#3 marker; both on the persistent root disk.
   homeProfile = "/etc/NetworkManager/system-connections/HomeNet.nmconnection";
   noHomeRouter = "/var/lib/test-fallback/no-home-router";
 
+  # For the portal's rarely taken paths, driven against a second copy of the deployed
+  # portal script: `systemctl` is replaced so a successful submit records its reboot
+  # instead of performing it, and for the failure path `nmcli` is replaced by one that
+  # always fails. Both log where the test can read them.
+  portalLog = "/run/portal-under-test";
+  fakeSystemctl = pkgs.writeShellScriptBin "systemctl" ''
+    echo "systemctl $*" >> ${portalLog}/systemctl.log
+  '';
+  failingNmcli = pkgs.writeShellScriptBin "nmcli" ''
+    echo "nmcli $*" >> ${portalLog}/nmcli.log
+    exit 1
+  '';
+
+  # udhcpc action script for the phone (runs inside the netns): configure the
+  # interface from the lease and record the offered options for assertions.
   udhcpcScript = pkgs.writeShellScript "phone-udhcpc-script" ''
     # $ip/$mask/$router/$dns/$interface come from udhcpc's lease environment.
     IP=${pkgs.iproute2}/bin/ip
@@ -191,7 +204,11 @@ nixpkgs.lib.nixos.runTest {
     system.stateVersion = stateVersion;
   };
 
-  testScript = ''
+  testScript = { nodes, ... }:
+    let
+      portalExec = nodes.machine.systemd.services.connectivity-fallback-portal.serviceConfig.ExecStart;
+      realNmcli = nodes.machine.common.connectivityFallback.tools.networkmanager;
+    in ''
     import re
 
 
@@ -366,6 +383,59 @@ nixpkgs.lib.nixos.runTest {
             '[ "$(systemctl is-active connectivity-fallback-setup.service)" = inactive ]'
         )
 
+    with subtest("boot #2: the portal saves open networks, replaces re-entered ones, reports failures"):
+        # The deployed portal script once more, on a side port, so these submissions cost no
+        # reboots: only `systemctl` is swapped (and `nmcli`, for the failure). The real portal
+        # took the WPA2 path on boot #1.
+        def start_portal(nmcli_bin):
+            machine.succeed("rm -rf ${portalLog} && install -d ${portalLog}")
+            machine.succeed(
+                "systemd-run --collect --unit=portal-under-test --setenv=CF_PORT=8080 "
+                f"--setenv=PATH=${fakeSystemctl}/bin:{nmcli_bin} ${portalExec}"
+            )
+            machine.wait_until_succeeds("curl -s -o /dev/null http://127.0.0.1:8080/")
+
+        def submit(form, code):
+            out = machine.succeed(
+                f"curl -s -w '\\n%{{http_code}}' -X POST --data '{form}' http://127.0.0.1:8080/submit"
+            )
+            body, _, got = out.rpartition("\n")
+            assert got == str(code), (form, got, body)
+
+        start_portal("${realNmcli}/bin")
+
+        # A blank password is an open network: a profile with no security at all, joined
+        # automatically. Saved, then the reboot that ends every session.
+        submit("ssid=OpenCafe&psk=", 200)
+        fields = machine.succeed(
+            "nmcli -g 802-11-wireless.ssid,connection.autoconnect connection show OpenCafe"
+        ).split()
+        assert fields == ["OpenCafe", "yes"], fields
+        machine.fail(
+            "grep -q '^\\[wifi-security\\]' /etc/NetworkManager/system-connections/OpenCafe.nmconnection"
+        )
+        machine.wait_until_succeeds("grep -qx 'systemctl reboot' ${portalLog}/systemctl.log", timeout=30)
+
+        # Entered twice -- the first password was wrong: one profile, with the second one.
+        submit("ssid=Twice&psk=firstpass1", 200)
+        submit("ssid=Twice&psk=secondpass2", 200)
+        names = machine.succeed("nmcli -g NAME connection show").split("\n")
+        assert names.count("Twice") == 1, names
+        psk = machine.succeed("nmcli -s -g 802-11-wireless-security.psk connection show Twice").strip()
+        assert psk == "secondpass2", psk
+
+        # NetworkManager refusing the profile: an error page, and no reboot -- the session
+        # stays up for another try.
+        machine.succeed("systemctl stop portal-under-test")
+        start_portal("${failingNmcli}/bin")
+        submit("ssid=Broken&psk=brokenpass1", 500)
+        machine.succeed("grep -q 'nmcli connection add .* con-name Broken' ${portalLog}/nmcli.log")
+        # The reboot of a successful submit is 2s out; give it twice that to show up.
+        machine.succeed("sleep 4; test ! -e ${portalLog}/systemctl.log")
+
+        machine.succeed("systemctl stop portal-under-test")
+        machine.succeed("nmcli connection delete OpenCafe Twice")
+
     with subtest("boot #2: home wifi dies -> setup re-opens the firewall; safety net reboots"):
         # Plant the marker (persistent disk) so boot #3 has no home wifi either.
         machine.succeed("install -D /dev/null ${noHomeRouter}")
@@ -377,7 +447,7 @@ nixpkgs.lib.nixos.runTest {
         machine.wait_for_unit("connectivity-fallback-setup.service")
         rules = machine.succeed("nft list chain inet nixos-fw input-allow")
         assert 'iifname "wlan0" udp dport { 53, 67 } accept' in rules, rules
-        # The setupTimeout (3min) systemd-run unit reboots the machine on its own.
+        # The setupTimeout (5min) systemd-run unit reboots the machine on its own.
         machine.wait_for_shutdown()
 
     with subtest("boot #3: self-heal loop re-enters setup mode with no help"):

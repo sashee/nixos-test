@@ -150,6 +150,12 @@ let
       ++ lib.optional firewallManaged cfg.tools.nftables;
     text = ''
       set -x
+      # Safety net first: reboot after the timeout, so a transient outage self-heals and known
+      # networks are retried on the fresh boot. Armed before anything below that can fail --
+      # the script stops at the first failing step, and the check runs once per boot, so a
+      # session that failed to raise its AP without a reboot armed would leave the host with
+      # neither an AP nor a way back until something else rebooted it.
+      systemd-run --on-active=${cfg.setupTimeout} --unit=connectivity-fallback-reboot ${cfg.tools.systemd}/bin/systemctl reboot
       ${lib.optionalString firewallManaged ''
         # Open the AP service ports (DNS, DHCP, portal) for this setup session only, so
         # they stay closed in normal (station-mode) operation. The rules must go into the
@@ -161,7 +167,7 @@ let
         # check would silently skip the openings and leave the portal unreachable for
         # the whole session (seen on a slow TCG boot in CI). If nft fails here, the
         # unit fails loudly instead. No teardown is needed: every setup session ends
-        # in a reboot (portal submit or the setupTimeout safety net below), and runtime
+        # in a reboot (portal submit or the setupTimeout safety net above), and runtime
         # rules do not survive it. Caveat: a firewall reload mid-setup wipes them for
         # the rest of the session.
         nft insert rule inet nixos-fw input-allow iifname "${cfg.interface}" udp dport "{ 53, 67 }" accept
@@ -185,9 +191,6 @@ let
       # Bring up DHCP/DNS and the captive portal (started explicitly, ordering owned here).
       systemctl start --no-block connectivity-fallback-dnsmasq.service
       systemctl start --no-block connectivity-fallback-portal.service
-      # Safety net: reboot after the timeout so a transient outage self-heals and known
-      # networks are retried on the fresh boot.
-      systemd-run --on-active=${cfg.setupTimeout} --unit=connectivity-fallback-reboot ${cfg.tools.systemd}/bin/systemctl reboot
     '';
   };
 
