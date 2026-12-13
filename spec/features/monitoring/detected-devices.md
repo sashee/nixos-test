@@ -81,6 +81,7 @@ one per port on every hub, whether or not a device is attached
 #### wifi_scan
 
 scans the nearby wifi networks
+uses passive scan
 
 * attributes:
     * interface: e.g. "wlan0"
@@ -89,9 +90,7 @@ scans the nearby wifi networks
     * skipped_reason: null | "ap-mode" | "interface-down" | "busy". The radio cannot scan while
       running the fallback AP -- the phy allows `#{managed} <= 1, #{AP} <= 1 ... #channels <= 1` --
       and a request while the manager is mid-scan returns -EBUSY
-    * passive: true when read from the kernel BSS cache without triggering a sweep. iwd does not
-      populate that cache (a dump returns only the associated BSS), so on this host it is always
-      false; a wpa_supplicant host can read it for free
+    * passive: true when the scan sent no probe requests
     * duration_ms
     * bss_count: rows emitted below
 
