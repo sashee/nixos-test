@@ -884,7 +884,9 @@ aarch64, and not even the same nixpkgs — the aarch64 checks evaluate against
 `nixos-raspberrypi.inputs.nixpkgs`, these against this flake's own, so package
 versions and the systemd under test differ in both directions. Kernel-dependent
 behaviour is aarch64-only by construction, which is why `required-kernel-modules`
-has no x86 twin at all.
+has no x86 twin at all. Neither do `required-firmware` and `required-device-tree`:
+their subject (the brcm firmware, the booted DTB) only exists in the image `mkRpi5`
+builds, so `hosts/rpi5/hardware-checks.nix` is composed there and nowhere else.
 
 This set is also where the host-independent x86 checks live — `monitoring-platform*`,
 `monitoring-nix-gc`, `monitoring-iroh-ssh` and `connectivity-fallback-timing`, under
