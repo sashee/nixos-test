@@ -22,7 +22,6 @@
 ## Wifi
 
 * [](./features/wifi.md)
-* uses IWD
 
 ### Setup helper
 

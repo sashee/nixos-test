@@ -1,5 +1,6 @@
 ## Wifi
 
+* uses NetworkManager
 * connects automatically to known networks
 * power save is off
 * uses randomized MAC

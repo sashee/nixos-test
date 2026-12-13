@@ -19,7 +19,6 @@
 ## Wifi
 
 * [](./features/wifi.md)
-* uses NetworkManager
 
 ## DNS-over-HTTPS
 
