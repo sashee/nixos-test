@@ -12,21 +12,46 @@ let
   firewallManaged = config.networking.firewall.enable && config.networking.nftables.enable;
 
   apProfileName = cfg.ap.ssid;
+  # In NetworkManager's runtime profile directory: an in-memory profile, gone at the reboot
+  # that ends every setup session, so the AP can never come up on its own.
+  apProfilePath = "/run/NetworkManager/system-connections/${apProfileName}.nmconnection";
 
-  # iwd AP profile. WPA2 with passphrase == SSID ("open in practice": the password is
-  # the visible network name), pinned to a legal 2.4GHz channel. Verified on the rpi5
-  # brcmfmac: iwd's auto channel selection picks regulatory-restricted channels and the
-  # firmware rejects them (START_AP -52), so the channel MUST be pinned; and iwd's HT40
-  # width is also rejected (chspec ch8/40MHz -> -52), so DisableHT forces the 20MHz that
-  # the firmware accepts. No [IPv4] group -> iwd runs no DHCP; the setup service assigns
-  # the gateway IP and dnsmasq serves DHCP.
-  apProfile = pkgs.writeText "${apProfileName}.ap" ''
-    [Security]
-    Passphrase=${cfg.ap.ssid}
+  gatewayCidr = "${cfg.subnet.gateway}/${toString cfg.subnet.prefix}";
 
-    [General]
-    Channel=${toString cfg.ap.channel}
-    DisableHT=true
+  # NetworkManager AP profile. WPA2 with passphrase == SSID ("open in practice": the password
+  # is the visible network name), pinned to a legal 2.4GHz channel at 20MHz. Found on the
+  # rpi5 brcmfmac under iwd: auto channel selection picks regulatory-restricted channels the
+  # firmware rejects (START_AP -52), so the channel MUST be pinned; and a 40MHz width is
+  # rejected too (chspec ch8/40MHz -> -52), hence channel-width=20 (MHz). The gateway address
+  # is static and NetworkManager runs no DHCP of its own (no "shared" method): the module's
+  # dnsmasq serves DHCP and the wildcard DNS the captive portal needs.
+  apProfile = pkgs.writeText "${apProfileName}.nmconnection" ''
+    [connection]
+    id=${apProfileName}
+    type=wifi
+    interface-name=${cfg.interface}
+    autoconnect=false
+
+    [wifi]
+    mode=ap
+    ssid=${cfg.ap.ssid}
+    band=bg
+    channel=${toString cfg.ap.channel}
+    channel-width=20
+
+    [wifi-security]
+    key-mgmt=wpa-psk
+    psk=${cfg.ap.ssid}
+    proto=rsn
+    pairwise=ccmp
+    group=ccmp
+
+    [ipv4]
+    method=manual
+    address1=${gatewayCidr}
+
+    [ipv6]
+    method=disabled
   '';
 
   leaseFile = "/run/connectivity-fallback-dnsmasq/dnsmasq.leases";
@@ -46,35 +71,27 @@ let
   '';
 
   portalPy = pkgs.writeText "connectivity-fallback-portal.py" ''
-    import os, re, html, subprocess, threading, http.server, urllib.parse, pathlib
+    import os, html, subprocess, threading, http.server, urllib.parse
 
     GATEWAY = os.environ.get("CF_GATEWAY", "10.42.0.1")
     PORT = int(os.environ.get("CF_PORT", "80"))
     TITLE = os.environ.get("CF_TITLE", "Wi-Fi setup")
-    IWD_DIR = pathlib.Path("/var/lib/iwd")
 
     PAGE = """<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1"><title>%s</title></head><body style="font-family:sans-serif;max-width:28rem;margin:2rem auto;padding:0 1rem">%s</body></html>"""
 
     FORM = """<h1>%s</h1><p>Enter the Wi-Fi network for this device to join.</p><form method=POST action="/submit"><p><label>Network name (SSID)<br><input name=ssid required style="width:100%%;padding:.5rem"></label></p><p><label>Password<br><input name=psk type=password style="width:100%%;padding:.5rem" placeholder="leave blank for open network"></label></p><p><button type=submit style="padding:.6rem 1.2rem">Connect and reboot</button></p></form>"""
 
-    def encode_path(ssid, ext):
-        if re.fullmatch(r"[A-Za-z0-9 _.-]+", ssid):
-            name = ssid
-        else:
-            name = "=" + ssid.encode("utf-8").hex()
-        return IWD_DIR / (name + "." + ext)
-
     def write_credentials(ssid, psk):
+        # A saved NetworkManager profile (/etc/NetworkManager/system-connections), written by
+        # nmcli, which owns the keyfile format and its escaping. One profile per SSID: an
+        # earlier one under the same name goes first, so re-entering a password replaces a
+        # wrong one instead of leaving NetworkManager two to choose from.
+        subprocess.run(["nmcli", "connection", "delete", "id", ssid], capture_output=True)
+        cmd = ["nmcli", "connection", "add", "type", "wifi", "con-name", ssid, "ssid", ssid,
+               "connection.autoconnect", "yes"]
         if psk:
-            path = encode_path(ssid, "psk")
-            content = "[Security]\nPassphrase=" + psk + "\n"
-        else:
-            path = encode_path(ssid, "open")
-            content = "[Settings]\nAutoConnect=true\n"
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(content)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+            cmd += ["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", psk]
+        subprocess.run(cmd, check=True, capture_output=True)
 
     def reboot_soon():
         subprocess.run(["systemctl", "reboot"], check=False)
@@ -111,7 +128,11 @@ let
             if psk and not (8 <= len(psk) <= 63):
                 self._send(400, PAGE % (TITLE, "<p>Invalid password (8..63 chars, or blank).</p>"))
                 return
-            write_credentials(ssid, psk)
+            try:
+                write_credentials(ssid, psk)
+            except subprocess.CalledProcessError:
+                self._send(500, PAGE % (TITLE, "<p>Could not save the network.</p>"))
+                return
             body = "<h1>Saved</h1><p>Connecting to <b>" + html.escape(ssid) + "</b> and rebooting. If it cannot join, this setup network reappears shortly.</p>"
             self._send(200, PAGE % (TITLE, body))
             try:
@@ -123,11 +144,9 @@ let
     http.server.ThreadingHTTPServer(("", PORT), H).serve_forever()
   '';
 
-  gatewayCidr = "${cfg.subnet.gateway}/${toString cfg.subnet.prefix}";
-
   setupScript = pkgs.writeShellApplication {
     name = "connectivity-fallback-setup";
-    runtimeInputs = [ cfg.tools.iwd cfg.tools.iw cfg.tools.iproute2 cfg.tools.systemd cfg.tools.coreutils ]
+    runtimeInputs = [ cfg.tools.networkmanager cfg.tools.iw cfg.tools.systemd cfg.tools.coreutils ]
       ++ lib.optional firewallManaged cfg.tools.nftables;
     text = ''
       set -x
@@ -150,18 +169,19 @@ let
       ''}
       # Regulatory domain: required so the firmware permits beaconing in AP mode.
       iw reg set ${cfg.regulatoryCountry} || true
-      # Materialize the AP profile where iwd expects it (regenerated from the store).
-      install -d -m 0700 /var/lib/iwd/ap
-      install -m 0600 ${apProfile} /var/lib/iwd/ap/${apProfileName}.ap
-      # Switch the radio to AP mode and start the WPA2 (open-in-practice) AP.
-      iwctl device ${cfg.interface} set-property Mode ap
-      sleep 1
-      iwctl ap ${cfg.interface} start-profile ${apProfileName}
-      sleep 2
-      # We own IP config (profile has no [IPv4]); assign the gateway address.
-      ip addr flush dev ${cfg.interface} || true
-      ip addr add ${gatewayCidr} dev ${cfg.interface} || true
-      ip link set ${cfg.interface} up || true
+      # Materialize the AP profile (regenerated from the store) and bring it up: the radio
+      # leaves station mode and starts the WPA2 (open-in-practice) AP with the gateway
+      # address on it. `up` returns once the AP is running, so dnsmasq below binds to an
+      # interface that already has its address.
+      #
+      # `reload`, not `load <file>`: nixpkgs builds NetworkManager with its runtime dir at
+      # /var/run/NetworkManager, and `load` compares path strings, so it rejects the /run
+      # spelling of that same directory ("no settings plugin could load"). A reload rescans
+      # the directory itself.
+      install -d -m 0700 /run/NetworkManager/system-connections
+      install -m 0600 ${apProfile} ${apProfilePath}
+      nmcli connection reload
+      nmcli --wait 60 connection up id ${lib.escapeShellArg apProfileName}
       # Bring up DHCP/DNS and the captive portal (started explicitly, ordering owned here).
       systemctl start --no-block connectivity-fallback-dnsmasq.service
       systemctl start --no-block connectivity-fallback-portal.service
@@ -191,8 +211,9 @@ let
       # on remote state that can rot. Association state cannot. It is read straight from
       # the kernel and needs no DNS, no TLS and no egress.
       #
-      # `iw` (nl80211) rather than `iwctl`: the kernel's view does not depend on iwd's
-      # D-Bus being up, and iwd being wedged is precisely a moment we must not misread.
+      # `iw` (nl80211) rather than `nmcli`: the kernel's view does not depend on
+      # NetworkManager's D-Bus being up, and a wedged wifi manager is precisely a moment we
+      # must not misread.
       iface=${lib.escapeShellArg cfg.interface}
       samples=${toString cfg.association.samples}
       interval=${toString cfg.association.intervalSeconds}
@@ -242,7 +263,7 @@ in
     regulatoryCountry = lib.mkOption {
       type = lib.types.str;
       default = "HU";
-      description = "ISO alpha-2 regulatory country. Required for AP beaconing.";
+      description = "ISO alpha-2 regulatory country, set from boot (kernel parameter) and again before beaconing. Required for AP beaconing.";
     };
 
     ap = {
@@ -313,11 +334,15 @@ in
     };
 
     tools = {
-      iwd = lib.mkPackageOption pkgs "iwd" { };
+      networkmanager = lib.mkOption {
+        type = lib.types.package;
+        default = config.networking.networkmanager.package;
+        defaultText = lib.literalExpression "config.networking.networkmanager.package";
+        description = "Provides `nmcli`, from the NetworkManager the host runs.";
+      };
       iw = lib.mkPackageOption pkgs "iw" { };
       dnsmasq = lib.mkPackageOption pkgs "dnsmasq" { };
       python3 = lib.mkPackageOption pkgs "python3" { };
-      iproute2 = lib.mkPackageOption pkgs "iproute2" { };
       nftables = lib.mkPackageOption pkgs "nftables" { };
       coreutils = lib.mkPackageOption pkgs "coreutils" { };
       systemd = lib.mkPackageOption pkgs "systemd" { };
@@ -326,17 +351,18 @@ in
 
   config = lib.mkIf cfg.enable {
     assertions = [
-      { assertion = config.networking.wireless.iwd.enable;
-        message = "common.connectivityFallback requires networking.wireless.iwd.enable."; }
-      { assertion = !config.networking.networkmanager.enable;
-        message = "common.connectivityFallback manages the radio via iwd; disable NetworkManager."; }
+      { assertion = config.networking.networkmanager.enable;
+        message = "common.connectivityFallback drives the radio through NetworkManager; enable it."; }
       { assertion = builtins.stringLength cfg.ap.ssid >= 8;
         message = "common.connectivityFallback.ap.ssid must be >= 8 chars (reused as WPA2 passphrase)."; }
     ];
 
     environment.systemPackages = [ cfg.tools.iw ];
 
-    networking.wireless.iwd.settings.General.Country = cfg.regulatoryCountry;
+    # The regulatory domain from the first moment the radio exists, for station mode as much
+    # as for the AP (the setup script sets it again before beaconing). iwd used to set it from
+    # its own Country= at startup; NetworkManager has no such setting.
+    boot.kernelParams = [ "cfg80211.ieee80211_regdom=${cfg.regulatoryCountry}" ];
 
     # No static firewall openings: the setup script inserts session-scoped accepts for
     # the AP service ports into the running nixos-fw ruleset, so in normal (station
@@ -344,14 +370,15 @@ in
 
     systemd.services.connectivity-fallback-check = {
       description = "Check WiFi association; enter WiFi setup mode if not associated";
-      # Ordered after iwd like the setup service below, for a narrower reason: OnBootSec
-      # is monotonic from KERNEL boot, so it does not wait for userspace. On a boot slow
-      # enough that iwd has not started by bootGrace, the check would otherwise sample a
-      # radio nobody is managing, read "not associated" every time, and raise the AP on a
-      # host that would have joined a network seconds later. `After=` only (no Wants=), so
-      # this cannot pull iwd into a transaction that does not already have it -- which is
-      # what keeps the timing test working, where iwd is deliberately left unwanted.
-      after = [ "iwd.service" ];
+      # Ordered after NetworkManager like the setup service below, for a narrower reason:
+      # OnBootSec is monotonic from KERNEL boot, so it does not wait for userspace. On a boot
+      # slow enough that NetworkManager has not started by bootGrace, the check would
+      # otherwise sample a radio nobody is managing, read "not associated" every time, and
+      # raise the AP on a host that would have joined a network seconds later. `After=` only
+      # (no Wants=), so this cannot pull NetworkManager into a transaction that does not
+      # already have it -- which is what keeps the timing test working, where it is
+      # deliberately left unwanted.
+      after = [ "NetworkManager.service" ];
       serviceConfig = {
         Type = "oneshot";
         ExecStart = lib.getExe checkScript;
@@ -369,13 +396,13 @@ in
       timerConfig = { OnBootSec = cfg.bootGrace; AccuracySec = "1s"; Unit = "connectivity-fallback-check.service"; };
     };
 
-    # Started only by the check service; never wanted by a boot target. Ordered
-    # after iwd (the script drives it via iwctl) and after the firewall (the
+    # Started only by the check service; never wanted by a boot target. Ordered after
+    # NetworkManager (the script drives it via nmcli) and after the firewall (the
     # nixos-fw table must exist for the port openings), so a trigger that lands
     # mid-boot (slow boot + short bootGrace) waits instead of racing either.
     systemd.services.connectivity-fallback-setup = {
       description = "WiFi setup mode: AP + captive portal";
-      after = [ "iwd.service" ] ++ lib.optional firewallManaged "nftables.service";
+      after = [ "NetworkManager.service" ] ++ lib.optional firewallManaged "nftables.service";
       serviceConfig = { Type = "oneshot"; RemainAfterExit = true; ExecStart = lib.getExe setupScript; };
     };
 
@@ -390,7 +417,7 @@ in
 
     systemd.services.connectivity-fallback-portal = {
       description = "Captive portal web server for WiFi setup";
-      path = [ cfg.tools.systemd ];
+      path = [ cfg.tools.systemd cfg.tools.networkmanager ];
       environment = {
         CF_GATEWAY = cfg.subnet.gateway;
         CF_PORT = toString cfg.portal.listenPort;

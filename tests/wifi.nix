@@ -1,170 +1,428 @@
-{ nixpkgs, pkgs, stateVersion, machineModule }:
+{ nixpkgs, pkgs, stateVersion, machineModule, globalTimeout ? 3600 }:
 
-# spec/features/wifi.md -- power save is off -- on a real radio stack (mac80211_hwsim), against
-# whichever wifi daemon the host config runs: iwd on rpi5, NetworkManager on the laptops. The
-# test picks the daemon from the node's own config, so a host that switches stack is tested as
-# deployed rather than as this file assumed.
+# spec/features/wifi.md on a real radio stack (mac80211_hwsim), against the host config's own
+# NetworkManager -- every host's, per the spec, which the test asserts before anything else.
 #
-# The second hwsim radio is the access point, moved into its own network namespace and beaconing
-# a WPA2 network before the daemon starts, with the daemon's profile for it already in place --
-# so the node comes up exactly like a host with a known network in range. wlan0 is also put in
-# power save before the daemon starts: hwsim comes up with it off, where real chips (the Pi's
-# brcmfmac, the laptops' radios) come up with it on, and an "off" the radio started with would
-# pass this test without the daemon doing anything. Then:
+# Three radios: wlan0 stays with NetworkManager; wlan1 and wlan2 move into an "ap" network
+# namespace and serve two WPA2 networks the node knows, TestNet and OtherNet, each with DHCPv4,
+# router advertisements and stateful DHCPv6 (dnsmasq) -- one at a time, so which network the node
+# joins is the test's choice rather than NetworkManager's ranking. Everything the node is judged
+# on is read from the outside, as a network would see it:
 #
-#   1. at boot: associated by itself, power save reads off;
-#   2. with the daemon out of the picture, power save is switched back on;
-#   3. the daemon reconnects and power save is off again -- so it is applied on every
-#      connection, not once at boot.
+#   - its MAC, from the access point's station table;
+#   - its DHCP identity, from the client's own DHCPv4/DHCPv6 messages captured on the access
+#     point and decoded field by field below;
+#   - the air: hwsim0 hears every frame on the simulated medium, recorded from before
+#     NetworkManager starts, so a single frame carrying the permanent MAC -- a probe request, an
+#     authentication, anything -- fails the test.
 #
-# Both go through the daemon's real path, not a re-read of its config: iwd disables power save
-# per interface as it brings the netdev up (stopped, its socket-owned connection drops with it,
-# so the restart is a fresh bring-up), and NetworkManager on each activation. With the setting
-# removed the test fails, for both daemons.
+# The run: join TestNet (power save off, a non-permanent MAC, both leases); power save is forced
+# back on with the connection down and NetworkManager turns it off again on reconnect (the
+# same MAC again); TestNet goes away and OtherNet appears, and the node follows it by itself with
+# a different MAC; back to TestNet, the first MAC again; DHCP is checked across the two networks;
+# then a real reboot, and TestNet still sees the first MAC.
 #
-# What hwsim cannot show is brcmfmac honouring the request; on the Pi that is
-# `iw dev wlan0 get power_save`.
+# On rpi5 the detected-devices producer also sweeps the band, bypassing NetworkManager. It runs
+# here against the real radio while wlan0 holds its permanent address (as at boot, before the
+# first association): the sweep must hear TestNet and put nothing on the air.
+#
+# Not shown here: brcmfmac honouring power save and the new address (on the Pi:
+# `iw dev wlan0 get power_save`, `iw dev wlan0 info`). Its scans take the same path as hwsim's:
+# NetworkManager puts a random MAC on the interface itself while disconnected, which is what
+# lets them hold on a chip that cannot randomize scan addresses.
 let
-  ssid = "TestNet";
-  passphrase = "testnet12345";
+  inherit (nixpkgs) lib;
 
-  hostapdConf = pkgs.writeText "test-hostapd.conf" ''
-    interface=wlan1
+  networks = [
+    { ssid = "TestNet"; iface = "wlan1"; channel = 1; v4 = "192.168.50"; v6 = "fd50"; passphrase = "testnet12345"; }
+    { ssid = "OtherNet"; iface = "wlan2"; channel = 11; v4 = "192.168.51"; v6 = "fd51"; passphrase = "othernet12345"; }
+  ];
+  byName = lib.listToAttrs (map (net: lib.nameValuePair net.ssid net) networks);
+
+  hostapdConf = net: pkgs.writeText "test-hostapd-${net.ssid}.conf" ''
+    interface=${net.iface}
     driver=nl80211
-    ssid=${ssid}
+    ssid=${net.ssid}
     hw_mode=g
-    channel=6
+    channel=${toString net.channel}
     wpa=2
     wpa_key_mgmt=WPA-PSK
-    wpa_passphrase=${passphrase}
+    wpa_passphrase=${net.passphrase}
     rsn_pairwise=CCMP
   '';
 
-  iwdProfile = pkgs.writeText "${ssid}.psk" ''
-    [Security]
-    Passphrase=${passphrase}
-  '';
+  # DHCPv6 ranges without "slaac": the advertisements set the managed flag and leave autonomous
+  # addressing off, so a v6 address in the range can only have come over DHCPv6. --bind-dynamic
+  # because wlan2's addresses only appear once OtherNet goes up.
+  dnsmasqConf = pkgs.writeText "test-dnsmasq.conf" (''
+    port=0
+    bind-dynamic
+    except-interface=lo
+    no-resolv
+    no-hosts
+    dhcp-authoritative
+    enable-ra
+    dhcp-leasefile=/run/test-wifi/dnsmasq.leases
+    pid-file=/run/test-wifi/dnsmasq.pid
+  '' + lib.concatMapStrings (net: ''
+    interface=${net.iface}
+    dhcp-range=${net.v4}.100,${net.v4}.199,1h
+    dhcp-range=${net.v6}::100,${net.v6}::1ff,64,1h
+  '') networks);
 
-  # No IP configuration: the AP side runs no DHCP server, and association is all this test
-  # reads. With both methods disabled NetworkManager completes activation at layer 2.
-  nmProfile = pkgs.writeText "${ssid}.nmconnection" ''
+  # As a network joined from the Plasma GUI is saved: nothing about MACs, DHCP or addressing, so
+  # the host's own defaults decide all of it.
+  nmProfile = net: pkgs.writeText "${net.ssid}.nmconnection" ''
     [connection]
-    id=${ssid}
+    id=${net.ssid}
     type=wifi
-    interface-name=wlan0
 
     [wifi]
     mode=infrastructure
-    ssid=${ssid}
+    ssid=${net.ssid}
 
     [wifi-security]
     key-mgmt=wpa-psk
-    psk=${passphrase}
+    psk=${net.passphrase}
 
     [ipv4]
-    method=disabled
+    method=auto
 
     [ipv6]
-    method=disabled
+    method=auto
   '';
 in
 nixpkgs.lib.nixos.runTest {
   name = "wifi";
   hostPkgs = pkgs;
   # Generous ceiling (not a fixed wait): fine under KVM, but the rpi variant runs under slow
-  # TCG emulation on the KVM-less aarch64 CI runner.
-  globalTimeout = 1800;
+  # TCG emulation on the KVM-less aarch64 CI runner, and this test boots twice.
+  inherit globalTimeout;
 
-  nodes.machine = { config, lib, pkgs, ... }: {
-    imports = [ machineModule ];
-
-    networking.hostName = "wifi-test";
-    system.stateVersion = stateVersion;
-
-    # phy0/wlan0 stays with the daemon under test; phy1/wlan1 becomes the access point.
-    boot.kernelModules = [ "mac80211_hwsim" ];
-    boot.extraModprobeConfig = "options mac80211_hwsim radios=2";
-
-    environment.systemPackages = [ pkgs.iw ];
-
-    # qemu-vm.nix forces `networking.wireless.enable = mkVMOverride false` on every test VM,
-    # which on a NetworkManager host removes the wpa_supplicant it drives -- NM then fails to
-    # D-Bus activate it and never touches the radio. Undo exactly that override, under the
-    # same condition NM's own module turns wpa_supplicant on, so the node runs the deployed
-    # stack. iwd hosts keep it off, as deployed (iwd refuses to run alongside it).
-    networking.wireless.enable = lib.mkIf
-      (config.networking.networkmanager.enable
-        && config.networking.networkmanager.wifi.backend == "wpa_supplicant")
-      (lib.mkOverride 9 true);
-
-    # The Pi's lifecycle for hwsim's radio: iwd keeps brcmfmac's default interface (its built-in
-    # DriverQuirks list) but deletes and recreates any other, and a recreated netdev starts with
-    # power save off -- dropping the boot state set below, and taking wlan0 away whenever iwd
-    # stops. Inert on a host without iwd.
-    networking.wireless.iwd.settings.DriverQuirks.DefaultInterface = "mac80211_hwsim";
-
-    # Ahead of the daemon, so wlan1 is gone from its namespace before it can claim the radio,
-    # wlan0 is in the power-save state real hardware boots with (see the header), and the
-    # profile is there when the daemon loads its known networks. wpa_supplicant too: the move
-    # is a wlan "remove" uevent, and nixpkgs' udev rule answers that with a try-restart that
-    # kills a wpa_supplicant still in its start-up.
-    systemd.services.test-wifi-setup = {
-      wantedBy = [ "multi-user.target" ];
-      before = [ "iwd.service" "NetworkManager.service" "wpa_supplicant.service" ];
-      path = [ pkgs.iproute2 pkgs.iw pkgs.coreutils pkgs.systemd ];
-      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
-      script = ''
-        while [ ! -e /sys/class/net/wlan1 ]; do sleep 0.2; done
-        iw dev wlan0 set power_save on
-        ip netns add ap
-        iw phy "$(cat /sys/class/net/wlan1/phy80211/name)" set netns name ap
-        ip netns exec ap ip link set wlan1 up
-        systemd-run --unit=test-hostapd ip netns exec ap ${pkgs.hostapd}/bin/hostapd ${hostapdConf}
-      '' + lib.optionalString config.networking.wireless.iwd.enable ''
-        install -d -m 0700 /var/lib/iwd
-        install -m 0600 ${iwdProfile} /var/lib/iwd/${ssid}.psk
-      '' + lib.optionalString config.networking.networkmanager.enable ''
-        install -d -m 0700 /run/NetworkManager/system-connections
-        install -m 0600 ${nmProfile} /run/NetworkManager/system-connections/${ssid}.nmconnection
+  nodes.machine = { config, lib, pkgs, ... }:
+    let
+      # `test-ap up|down <network>`: one network's access point in the "ap" namespace. Starting
+      # hostapd switches the interface to AP mode, a down/up that drops IPv6 addresses, so the
+      # addresses go on once it is up.
+      testAp = pkgs.writeShellScriptBin "test-ap" ''
+        set -euo pipefail
+        export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.gnugrep pkgs.iproute2 pkgs.iw pkgs.systemd ]}
+        case "$2" in
+        ${lib.concatMapStrings (net: ''
+          ${net.ssid}) iface=${net.iface} conf=${hostapdConf net} v4=${net.v4} v6=${net.v6} ;;
+        '') networks}
+          *) echo "test-ap: unknown network $2" >&2; exit 1 ;;
+        esac
+        case "$1" in
+          up)
+            systemd-run --collect --unit="test-hostapd-$iface" \
+              ip netns exec ap ${pkgs.hostapd}/bin/hostapd "$conf"
+            until ip netns exec ap iw dev "$iface" info | grep -q 'type AP' \
+              && ip netns exec ap ip link show "$iface" | grep -q 'state UP'; do
+              sleep 0.2
+            done
+            ip netns exec ap ip addr replace "$v4.1/24" dev "$iface"
+            ip netns exec ap ip -6 addr replace "$v6::1/64" dev "$iface" nodad
+            ;;
+          down) systemctl stop "test-hostapd-$iface" ;;
+          *) echo "test-ap: up|down <network>" >&2; exit 1 ;;
+        esac
       '';
+    in
+    {
+      imports = [ machineModule ./nm-wifi-node.nix ];
+
+      networking.hostName = "wifi-test";
+      system.stateVersion = stateVersion;
+
+      boot.kernelModules = [ "mac80211_hwsim" ];
+      boot.extraModprobeConfig = "options mac80211_hwsim radios=3";
+
+      environment.systemPackages = [ pkgs.iw pkgs.ethtool pkgs.tcpdump testAp ];
+
+      # On every boot, ahead of NetworkManager: the access point radios leave its namespace
+      # before it can claim them, wlan0 is in the power-save state real hardware boots with
+      # (hwsim comes up with it off, real chips with it on, and an "off" the radio started with
+      # would pass without NetworkManager doing anything), the recordings are running before its
+      # first frame, TestNet is on the air and the profiles are where it loads known networks.
+      # wpa_supplicant too: moving a radio is a wlan "remove" uevent, and nixpkgs' udev rule
+      # answers that with a try-restart that kills a wpa_supplicant still in its start-up.
+      systemd.services.test-wifi-setup = {
+        wantedBy = [ "multi-user.target" ];
+        before = [ "NetworkManager.service" "wpa_supplicant.service" ];
+        path = [ pkgs.coreutils pkgs.gnugrep pkgs.iproute2 pkgs.iw pkgs.systemd testAp ];
+        serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+        script = ''
+          while [ ! -e /sys/class/net/wlan2 ]; do sleep 0.2; done
+          iw dev wlan0 set power_save on
+          ip netns add ap
+          for i in wlan1 wlan2; do
+            iw phy "$(cat /sys/class/net/$i/phy80211/name)" set netns name ap
+            ip netns exec ap ip link set "$i" up
+          done
+          install -d /run/test-wifi
+
+          # Everything on the medium but beacons, and the node's DHCP messages per network.
+          ip link set hwsim0 up
+          systemd-run --collect --unit=test-air \
+            ${pkgs.tcpdump}/bin/tcpdump -i hwsim0 -U -w /run/test-wifi/air.pcap \
+            'not (type mgt subtype beacon)'
+          for i in wlan1 wlan2; do
+            systemd-run --collect --unit="test-dhcp-$i" ip netns exec ap \
+              ${pkgs.tcpdump}/bin/tcpdump -i "$i" -U -w "/run/test-wifi/dhcp-$i.pcap" \
+              'udp dst port 67 or udp dst port 547'
+          done
+          for u in test-air test-dhcp-wlan1 test-dhcp-wlan2; do
+            until journalctl -u "$u" -o cat | grep -q 'listening on'; do sleep 0.2; done
+          done
+
+          # The control for the air recording: an active scan from wlan2's own (permanent)
+          # address, which the test then has to find.
+          ip netns exec ap iw dev wlan2 scan > /dev/null
+
+          test-ap up TestNet
+          systemd-run --collect --unit=test-dnsmasq \
+            ip netns exec ap ${pkgs.dnsmasq}/bin/dnsmasq -k --conf-file=${dnsmasqConf}
+
+          install -d -m 0700 /run/NetworkManager/system-connections
+          ${lib.concatMapStrings (net: ''
+            install -m 0600 ${nmProfile net} /run/NetworkManager/system-connections/${net.ssid}.nmconnection
+          '') networks}
+        '';
+      };
     };
-  };
 
   testScript = { nodes, ... }:
     let
-      iwd = nodes.machine.networking.wireless.iwd.enable;
-      networkmanager = nodes.machine.networking.networkmanager.enable;
-      # Take the daemon out of the picture / hand the radio back to it. `nmcli connection
-      # down` also blocks the profile's autoconnect, so NetworkManager stays out until `up`.
-      release = if iwd then "systemctl stop iwd.service" else "nmcli connection down ${ssid}";
-      resume = if iwd then "systemctl start iwd.service" else "nmcli connection up ${ssid}";
+      node = nodes.machine;
+      detectedDevices = lib.attrByPath [ "common" "detectedDevices" ] { enable = false; } node;
+      sweeps = detectedDevices.enable && detectedDevices.wifi.enable;
     in
-    if iwd == networkmanager then
-      throw "tests/wifi.nix: expected exactly one of iwd and NetworkManager on the node"
+    if sweeps && detectedDevices.wifi.interface != "wlan0" then
+      throw "tests/wifi.nix: detected-devices must scan wlan0, the radio under test"
     else ''
+      import base64
+      import re
+      import struct
+
+      NETWORKS = ${builtins.toJSON byName}
+
+
       def power_save():
           return machine.succeed("iw dev wlan0 get power_save").strip()
 
 
-      def wait_associated():
-          machine.wait_until_succeeds("iw dev wlan0 link | grep -q 'SSID: ${ssid}'", timeout=300)
+      def wait_joined(ssid):
+          machine.wait_until_succeeds(f"iw dev wlan0 link | grep -q 'SSID: {ssid}'", timeout=300)
 
+
+      def station(ssid):
+          """The node's MAC as the access point sees it."""
+          out = machine.succeed(f"ip netns exec ap iw dev {NETWORKS[ssid]['iface']} station dump")
+          macs = re.findall(r"^Station ([0-9a-f:]{17})", out, re.M)
+          assert len(macs) == 1, out
+          return macs[0]
+
+
+      def wait_leases(ssid):
+          """A DHCPv4 lease and a DHCPv6 address, both from the network's dnsmasq ranges."""
+          net = NETWORKS[ssid]
+          machine.wait_until_succeeds(
+              f"ip -4 addr show dev wlan0 | grep -Eq 'inet {net['v4']}\\.1[0-9]{{2}}/24'", timeout=300)
+          machine.wait_until_succeeds(
+              f"ip -6 addr show dev wlan0 | grep -Eq 'inet6 {net['v6']}::1[0-9a-f]{{2}}/128'", timeout=300)
+
+
+      def permanent_mac(iface, ns=""):
+          out = machine.succeed(f"{ns} ethtool -P {iface}")
+          found = re.search(r"([0-9a-f]{2}(:[0-9a-f]{2}){5})", out)
+          assert found, out
+          return found.group(1)
+
+
+      def on_air(bpf):
+          """Frames in this boot's recording matching a pcap filter."""
+          return int(machine.succeed(f"tcpdump -r /run/test-wifi/air.pcap -n '{bpf}' 2>/dev/null | wc -l"))
+
+
+      def check_air(perm):
+          w2 = permanent_mac("wlan2", "ip netns exec ap")
+          control = on_air(f"wlan addr2 {w2} and type mgt subtype probe-req")
+          assert control > 0, "the recording missed the control scan"
+          probes = on_air(f"type mgt subtype probe-req and not wlan addr2 {w2}")
+          assert probes > 0, "no scan of the node's was on the air"
+          leaks = on_air(f"wlan host {perm}")
+          assert leaks == 0, f"{leaks} frames carried the permanent MAC {perm}"
+
+
+      # --- DHCP: the client's messages, decoded from a pcap of Ethernet frames ------------------
+
+      def pcap_frames(pcap):
+          magic, = struct.unpack("<I", pcap[:4])
+          assert magic in (0xa1b2c3d4, 0xa1b23c4d), hex(magic)
+          linktype, = struct.unpack("<I", pcap[20:24])
+          assert linktype == 1, linktype
+          off = 24
+          while off + 16 <= len(pcap):
+              incl, = struct.unpack("<I", pcap[off + 8:off + 12])
+              frame = pcap[off + 16:off + 16 + incl]
+              off += 16 + incl
+              if len(frame) == incl:
+                  yield frame
+
+
+      def dhcp4_options(msg):
+          assert msg[236:240] == b"\x63\x82\x53\x63", msg[:240].hex()
+          opts, i = {}, 240
+          while i < len(msg) and msg[i] != 255:
+              if msg[i] == 0:
+                  i += 1
+                  continue
+              code, length = msg[i], msg[i + 1]
+              opts[code] = opts.get(code, b"") + msg[i + 2:i + 2 + length]
+              i += 2 + length
+          return opts
+
+
+      def dhcp6_options(msg):
+          opts, i = {}, 4
+          while i + 4 <= len(msg):
+              code, length = struct.unpack(">HH", msg[i:i + 4])
+              opts.setdefault(code, []).append(msg[i + 4:i + 4 + length])
+              i += 4 + length
+          return opts
+
+
+      def identity(pcap):
+          """What a network learns from the client: every value of each identifier it sent, the
+          hostname-bearing options it sent, and how many v4/v6 messages there were."""
+          ids = {k: set() for k in ("chaddr", "client-id", "vendor-class", "duid", "iaid", "vendor-class-6")}
+          named, counts = [], {"v4": 0, "v6": 0}
+          for frame in pcap_frames(pcap):
+              ethertype, = struct.unpack(">H", frame[12:14])
+              if ethertype == 0x0800:
+                  ip = frame[14:]
+                  msg = ip[(ip[0] & 0x0F) * 4 + 8:]
+                  opts = dhcp4_options(msg)
+                  counts["v4"] += 1
+                  ids["chaddr"].add(msg[28:34].hex())
+                  for code, key in ((61, "client-id"), (60, "vendor-class")):
+                      if code in opts:
+                          ids[key].add(opts[code].hex())
+                  named += [f"DHCPv4 option {c}" for c in (12, 81) if c in opts]
+              elif ethertype == 0x86DD:
+                  assert frame[14 + 6] == 17, "DHCPv6 behind an extension header"
+                  opts = dhcp6_options(frame[14 + 40 + 8:])
+                  counts["v6"] += 1
+                  ids["duid"] |= {v.hex() for v in opts.get(1, [])}
+                  ids["iaid"] |= {v[:4].hex() for c in (3, 4, 25) for v in opts.get(c, [])}
+                  ids["vendor-class-6"] |= {v.hex() for v in opts.get(16, [])}
+                  named += ["DHCPv6 option 39"] if 39 in opts else []
+          return ids, named, counts
+
+
+      def captured(ssid):
+          path = f"/run/test-wifi/dhcp-{NETWORKS[ssid]['iface']}.pcap"
+          return base64.b64decode(machine.succeed(f"base64 -w0 {path}"))
+
+
+      # --- the run ------------------------------------------------------------------------------
+
+      with subtest("the wifi manager is NetworkManager"):
+          machine.wait_for_unit("NetworkManager.service")
+          # LC_ALL=C: the laptops' Hungarian locale translates nmcli's state names.
+          devices = machine.succeed("LC_ALL=C nmcli -t -f DEVICE,TYPE,STATE device")
+          assert re.search(r"^wlan0:wifi:(?!unmanaged)", devices, re.M), devices
+          machine.fail("systemctl is-active iwd.service")
 
       machine.wait_for_unit("multi-user.target")
+      perm = permanent_mac("wlan0")
 
       with subtest("joins the known network by itself, with power save off"):
-          wait_associated()
+          wait_joined("TestNet")
           assert power_save() == "Power save: off", power_save()
 
-      with subtest("without the daemon, power save can be switched back on"):
-          machine.succeed("${release}")
+      with subtest("on TestNet with a MAC of its own, and DHCPv4 and DHCPv6 leases"):
+          test_mac = station("TestNet")
+          assert test_mac != perm, f"joined TestNet with the permanent MAC {perm}"
+          wait_leases("TestNet")
+
+      # `nmcli connection down` also blocks the profile's autoconnect, so NetworkManager stays
+      # out until `up`.
+      with subtest("with the connection down, power save can be switched back on"):
+          machine.succeed("nmcli connection down TestNet")
           machine.wait_until_succeeds("iw dev wlan0 link | grep -q 'Not connected'", timeout=60)
           machine.succeed("iw dev wlan0 set power_save on")
           assert power_save() == "Power save: on", power_save()
 
-      with subtest("the daemon turns it off again when it reconnects"):
-          machine.succeed("${resume}")
-          wait_associated()
+      with subtest("NetworkManager turns it off again when it reconnects, with the same MAC"):
+          machine.succeed("nmcli connection up TestNet")
+          wait_joined("TestNet")
           assert power_save() == "Power save: off", power_save()
+          assert station("TestNet") == test_mac, (station("TestNet"), test_mac)
+
+      with subtest("follows the known networks by itself: OtherNet gets a different MAC"):
+          machine.succeed("test-ap up OtherNet")
+          machine.succeed("test-ap down TestNet")
+          wait_joined("OtherNet")
+          other_mac = station("OtherNet")
+          assert other_mac not in (perm, test_mac), (other_mac, perm, test_mac)
+          wait_leases("OtherNet")
+
+      with subtest("back on TestNet, the MAC is the one TestNet saw first"):
+          machine.succeed("test-ap up TestNet")
+          machine.succeed("test-ap down OtherNet")
+          wait_joined("TestNet")
+          assert station("TestNet") == test_mac, (station("TestNet"), test_mac)
+
+      with subtest("DHCP: no identifier links the two networks, and no hostname is sent"):
+          seen = {ssid: identity(captured(ssid)) for ssid in NETWORKS}
+          for ssid, (ids, named, counts) in seen.items():
+              assert counts["v4"] > 0 and counts["v6"] > 0, (ssid, counts)
+              assert not named, (ssid, named)
+              # Randomized per network: nothing built from the permanent MAC.
+              for key in ("chaddr", "client-id", "duid"):
+                  assert not any(perm.replace(":", "") in v for v in ids[key]), (ssid, key, ids[key])
+          (test_ids, _, _), (other_ids, _, _) = seen["TestNet"], seen["OtherNet"]
+          for key in test_ids:
+              # "Randomized per network or not sent": whatever both networks got must differ.
+              # The IAID may be 0 instead, which the spec allows (RFC 7844 clients send 0).
+              ignore = {"00000000"} if key == "iaid" else set()
+              shared = (test_ids[key] & other_ids[key]) - ignore
+              assert not shared, (key, shared)
+          print({ssid: ids for ssid, (ids, _, _) in seen.items()})
+    '' + lib.optionalString sweeps ''
+
+      with subtest("detected-devices sweeps from the permanent address without transmitting"):
+          # As at boot before the first association: NetworkManager off the radio, wlan0 up on
+          # its permanent address, and a BSS cache that has forgotten TestNet, so only the sweep
+          # can bring it back.
+          machine.succeed("nmcli device set wlan0 managed no")
+          machine.wait_until_succeeds("iw dev wlan0 link | grep -q 'Not connected'", timeout=60)
+          machine.succeed(f"ip link set wlan0 down && ip link set wlan0 address {perm} && ip link set wlan0 up")
+          machine.wait_until_succeeds("! iw dev wlan0 scan dump | grep -q 'SSID: TestNet'", timeout=120)
+          before = on_air(f"wlan host {perm}")
+          # The run may still fail afterwards, posting to a collector this node need not have;
+          # the sweep is what is judged.
+          machine.execute("systemctl start detected-devices.service")
+          machine.succeed("iw dev wlan0 scan dump | grep -q 'SSID: TestNet'")
+          assert on_air(f"wlan host {perm}") == before == 0, before
+          # Handed back, NetworkManager rejoins TestNet by itself.
+          machine.succeed("nmcli device set wlan0 managed yes")
+          wait_joined("TestNet")
+          assert station("TestNet") == test_mac, (station("TestNet"), test_mac)
+    '' + ''
+
+      with subtest("the permanent MAC never went on the air"):
+          check_air(perm)
+
+      with subtest("after a reboot, TestNet sees the same MAC, and the air the same silence"):
+          machine.shutdown()
+          machine.start()
+          machine.wait_for_unit("multi-user.target")
+          wait_joined("TestNet")
+          assert station("TestNet") == test_mac, (station("TestNet"), test_mac)
+          wait_leases("TestNet")
+          check_air(perm)
     '';
 }

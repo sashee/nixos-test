@@ -31,8 +31,9 @@ let
       #
       # Deliberately NOT the trigger for wifi setup mode: that decision is local-only (see
       # modules/connectivity-fallback.nix), because new credentials cannot fix an ISP
-      # outage. This is the other half -- associated and iwd-healthy, but the stack is
-      # wedged (brcmfmac firmware halt, wedged dnscrypt, an IPv4LL lease, a broken route).
+      # outage. This is the other half -- associated and the wifi manager healthy, but the
+      # stack is wedged (brcmfmac firmware halt, wedged dnscrypt, an IPv4LL lease, a broken
+      # route).
       # A reboot does fix those, and nothing else on the box would ever notice.
 
       # Indeterminate beats wrong: if the probe cannot run at all, decide nothing. Rebooting

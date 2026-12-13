@@ -569,7 +569,9 @@ in
     credentialDirectory = "/etc/credentials/media-store-tunnel";
   };
 
-  networking.wireless.iwd.enable = true;
+  # Wifi is NetworkManager (modules/wifi.nix). It pulls ModemManager in by default, which can
+  # probe serial ports -- and the inverter and the BMS sit on USB serial adapters. No modem here.
+  networking.modemmanager.enable = false;
   common.connectivityFallback.enable = true;
   # The other half of the connectivity story: connectivityFallback only reacts to "not
   # associated to any wifi", because its remedy is new credentials. This one covers
@@ -577,10 +579,11 @@ in
   # lease, a broken route) by rebooting once nothing has resolved for hours -- on a headless
   # box with no LAN access that is otherwise a trip to the device.
   #
-  # Shorter than the module's 24h default, which this host earned on 2026-08-22: iwd's first
-  # association failed, it landed on a same-SSID BSS at -87 dBm, took a lease from a second
-  # router on that segment (192.168.0.254) and roamed back to the right BSS -- and dhcpcd does
-  # not re-DHCP on an intra-SSID roam, so the box sat behind a dead default route for 7 hours.
+  # Shorter than the module's 24h default, which this host earned on 2026-08-22, then still on
+  # iwd + dhcpcd: iwd's first association failed, it landed on a same-SSID BSS at -87 dBm, took a
+  # lease from a second router on that segment (192.168.0.254) and roamed back to the right BSS
+  # -- and dhcpcd does not re-DHCP on an intra-SSID roam, so the box sat behind a dead default
+  # route for 7 hours.
   # The watchdog had the right verdict in the journal by 03:14 and hourly after, and was still
   # 23 hours from acting when the box was power cycled by hand.
   #

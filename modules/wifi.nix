@@ -1,15 +1,47 @@
-# Spec: wifi power save is off (spec/features/wifi.md), on every host.
+# Spec: spec/features/wifi.md, on every host -- NetworkManager; power save is off; a random MAC
+# per SSID, the same on every connection to that network; scans never show the permanent MAC;
+# DHCP sends no identifier that links one network to another, and no hostname. Guarded by the
+# <host>-wifi checks.
 #
-# Both stacks are set unconditionally: each key is inert unless its daemon runs, so a host that
-# switches stack -- or runs NetworkManager on its iwd backend, which ignores NM's own powersave
-# key -- stays covered without a per-host line. Guarded by the <host>-wifi checks.
+# Why not iwd (which rpi5 ran until 2026-12): its per-network MAC is applied with the interface
+# up wherever the driver allows it, and dhcpcd only re-reads the hardware address of an interface
+# that is down -- so it went on using the permanent MAC (DHCPv4 never worked; the IPv6
+# link-local, router solicitations and DHCPv6 DUID all carried it). iwd's own DHCP drops any
+# network without DHCPv4, and the hosts must work on IPv6-only ones (spec/features/system).
 {
-  # iwd (rpi5): iwd disables power save itself on every interface it brings up, at startup and
-  # whenever the netdev reappears (e.g. after a brcmfmac firmware reset). A glob rather than
-  # "brcmfmac", so the setting follows the spec instead of the Pi's current chip.
-  networking.wireless.iwd.settings.DriverQuirks.PowerSaveDisable = "*";
+  networking.networkmanager = {
+    enable = true;
 
-  # NetworkManager (laptops): the global default for every profile that leaves wifi.powersave
-  # at "default" -- i.e. every network joined from the Plasma GUI. Applied on each activation.
-  networking.networkmanager.wifi.powersave = false;
+    # The global default for every profile that leaves wifi.powersave at "default" -- i.e. every
+    # network joined from the Plasma GUI or the Pi's setup portal. Applied on each activation.
+    wifi.powersave = false;
+
+    # A MAC per SSID, seeded by /var/lib/NetworkManager/secret_key: the same on every connection
+    # to that network and across reboots; a reinstall may change it, which the spec allows. A
+    # global default again, so it reaches every profile that leaves cloned-mac-address unset.
+    # NetworkManager sets it itself before each activation and only then starts its DHCP
+    # clients, so they never see a stale address.
+    wifi.macAddress = "stable-ssid";
+    # The module's default, restated because the spec rests on it: while not connected,
+    # NetworkManager puts a random MAC on the interface for its scans. It does that itself, so it
+    # holds on chips that cannot randomize scan addresses (the Pi's brcmfmac).
+    wifi.scanRandMacAddress = true;
+
+    # DHCP on wifi profiles (ethernet is out of scope for now): every identifier derives from the
+    # current, per-SSID MAC above, and the hostname is not sent -- NetworkManager sends it by
+    # default. A [connection-*] section is consulted ahead of [connection], key by key.
+    settings."connection-wifi" = {
+      match-device = "type:wifi";
+      "ipv4.dhcp-client-id" = "mac";
+      # 0, not false: NetworkManager parses this default as an integer ternary (0/1), and an
+      # unparsable "false" silently falls back to the profile's legacy default -- true.
+      "ipv4.dhcp-send-hostname" = 0;
+      # Its default ("lease", falling back to a DUID from /etc/machine-id) is the same on every
+      # network; "ll" is a DUID-LL from the current MAC.
+      "ipv6.dhcp-duid" = "ll";
+      # Its default ("ifname", a hash of the interface name) is the same on every network.
+      "ipv6.dhcp-iaid" = "mac";
+      "ipv6.dhcp-send-hostname" = 0;
+    };
+  };
 }

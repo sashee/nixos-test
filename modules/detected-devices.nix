@@ -82,9 +82,10 @@ in
         `OnCalendar` never fires at all.
 
         Note what the cadence costs on hosts with the radio collectors on. A WiFi sweep takes the
-        radio off-channel for several seconds: measured on the Pi it moved the host's own RTT from
-        1.4 ms to 133 ms peak, on the link its remote access runs over. Both radios also share one
-        antenna, so the BLE scan costs the WiFi link too.
+        radio off-channel for about 5 s (it is passive, so it dwells 120 ms per channel): measured
+        on the Pi it moved the host's own RTT from 1.4 ms to ~245 ms peak, ~60 ms average over the
+        sweep, on the link its remote access runs over. Both radios also share one antenna, so the
+        BLE scan costs the WiFi link too.
       '';
     };
 
@@ -119,11 +120,9 @@ in
         default = pkgs.iw;
         defaultText = lib.literalExpression "pkgs.iw";
         description = ''
-          Provides `iw`, which is used rather than a manager's own CLI because it is the only tool
-          present under both wireless managers this fleet runs: `iwctl` exists on the Pi and
-          `nmcli` on the laptops, but both iwd and NetworkManager are nl80211 clients and `iw`
-          talks nl80211 directly. Its output is also the only one carrying the information
-          elements a `wifi_bss` record needs.
+          Provides `iw`, which is used rather than `nmcli` because it talks nl80211 directly, so
+          it works whatever manages the radio, and its output is the only one carrying the
+          information elements a `wifi_bss` record needs.
         '';
       };
     };

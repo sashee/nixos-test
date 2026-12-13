@@ -1,14 +1,13 @@
 //! `iw dev <interface> scan` output parsing.
 //!
-//! `iw` rather than a manager's own CLI because it is the only tool present under both wireless
-//! managers this fleet runs: `iwctl` exists on the Pi and `nmcli` on the laptops, but both iwd and
-//! NetworkManager are nl80211 clients and `iw` talks nl80211 directly. Its output is also the only
-//! one carrying the information elements -- `iwctl station <dev> get-networks` reduces a BSS to a
-//! name, a security word and a signal bar.
+//! `iw` rather than the wifi manager's own CLI: it talks nl80211 directly, so it works whatever
+//! manages the radio, and its output is the only one carrying the information elements --
+//! `nmcli device wifi list` reduces a BSS to a name, a security word and a signal bar.
 //!
-//! A scan cannot be replaced by reading the kernel's BSS cache (`iw ... scan dump`) on this fleet:
-//! under iwd that cache holds only the associated BSS, because iwd keeps its own list. A
-//! wpa_supplicant host does populate it, which is what `wifi_scan.passive` records.
+//! A scan cannot be replaced by reading the kernel's BSS cache (`iw ... scan dump`): it holds only
+//! what the wifi manager heard in its last scan, and only for the cache's 30 s, so on a connected
+//! host it is mostly empty. The sweep is a passive one (`iw dev <interface> scan passive`), which
+//! `wifi_scan.passive` records.
 //!
 //! Everything here is a pure `&str -> T`; running `iw` lives in `main.rs`.
 

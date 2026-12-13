@@ -1,5 +1,5 @@
 {
-  networking.networkmanager.enable = true;
+  # NetworkManager itself comes from wifi.nix (spec/features/wifi.md), imported next to this.
 
   # Read the CMOS RTC in the initrd. nixpkgs builds rtc_cmos as a module and it
   # is not in the default initrd, so it otherwise loads in stage-2: the clock
