@@ -1,0 +1,5 @@
+required-device-tree.txt:
+
+# fan and CPU temperature
+/cooling_fan pwm-fan
+/axi/pcie@1000120000/rp1/pwm@9c000 raspberrypi,rp1-pwm
