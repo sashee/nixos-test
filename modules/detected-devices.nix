@@ -20,8 +20,6 @@ let
     [ "--socket" cfg.socketPath ]
     ++ lib.optionals cfg.usb.enable [ "--usb-devices-root" cfg.usb.devicesRoot ]
     ++ lib.optionals cfg.wifi.enable [
-      "--wifi-interface"
-      cfg.wifi.interface
       "--iw"
       (lib.getExe' cfg.wifi.package "iw")
     ]
@@ -107,13 +105,10 @@ in
     };
 
     wifi = {
-      enable = lib.mkEnableOption "scanning for nearby WiFi networks";
-
-      interface = lib.mkOption {
-        type = lib.types.str;
-        default = "wlan0";
-        description = "Wireless interface to scan on.";
-      };
+      # No interface option: every wifi interface `iw dev` lists is scanned, each into its own
+      # wifi_scan record. The name is udev's to give and has changed under this host before
+      # (wlan0 -> wld0 when iwd's link file went), so it is read at run time rather than pinned.
+      enable = lib.mkEnableOption "scanning for nearby WiFi networks on every wifi interface";
 
       package = lib.mkOption {
         type = lib.types.package;

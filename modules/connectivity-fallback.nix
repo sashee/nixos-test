@@ -25,12 +25,14 @@ let
   # firmware rejects (START_AP -52), so the channel MUST be pinned; and a 40MHz width is
   # rejected too (chspec ch8/40MHz -> -52), hence channel-width=20 (MHz). The gateway address
   # is static and NetworkManager runs no DHCP of its own (no "shared" method): the module's
-  # dnsmasq serves DHCP and the wildcard DNS the captive portal needs.
+  # dnsmasq serves DHCP and the wildcard DNS the captive portal needs. No interface-name: the
+  # radio's name is udev's to give (it went wlan0 -> wld0 on the Pi once iwd's link file was
+  # gone), so NetworkManager picks a wifi device that can host the AP, and the setup script asks
+  # it which one.
   apProfile = pkgs.writeText "${apProfileName}.nmconnection" ''
     [connection]
     id=${apProfileName}
     type=wifi
-    interface-name=${cfg.interface}
     autoconnect=false
 
     [wifi]
@@ -57,8 +59,11 @@ let
 
   leaseFile = "/run/connectivity-fallback-dnsmasq/dnsmasq.leases";
 
+  # Bound to the gateway address rather than to an interface name: only the AP interface carries
+  # that address, and only once the AP is up (the setup script starts dnsmasq after that), so
+  # this needs no name and the unit keeps one fixed name for system-metrics to follow.
   dnsmasqConf = pkgs.writeText "connectivity-fallback-dnsmasq.conf" ''
-    interface=${cfg.interface}
+    listen-address=${cfg.subnet.gateway}
     bind-interfaces
     except-interface=lo
     dhcp-authoritative
@@ -157,23 +162,6 @@ let
       # session that failed to raise its AP without a reboot armed would leave the host with
       # neither an AP nor a way back until something else rebooted it.
       systemd-run --on-active=${cfg.setupTimeout} --unit=connectivity-fallback-reboot ${cfg.tools.systemd}/bin/systemctl reboot
-      ${lib.optionalString firewallManaged ''
-        # Open the AP service ports (DNS, DHCP, portal) for this setup session only, so
-        # they stay closed in normal (station-mode) operation. The rules must go into the
-        # NixOS firewall's own input-allow chain: an accept in a separate nftables table
-        # would not bypass its drop policy (every hook chain sees the packet; any drop
-        # wins). Emitted only when this host runs the nftables firewall (eval-time gate);
-        # the unit is also ordered After=nftables.service, because a mid-boot trigger
-        # can otherwise run before the nixos-fw table exists -- a runtime existence
-        # check would silently skip the openings and leave the portal unreachable for
-        # the whole session (seen on a slow TCG boot in CI). If nft fails here, the
-        # unit fails loudly instead. No teardown is needed: every setup session ends
-        # in a reboot (portal submit or the setupTimeout safety net above), and runtime
-        # rules do not survive it. Caveat: a firewall reload mid-setup wipes them for
-        # the rest of the session.
-        nft insert rule inet nixos-fw input-allow iifname "${cfg.interface}" udp dport "{ 53, 67 }" accept
-        nft insert rule inet nixos-fw input-allow iifname "${cfg.interface}" tcp dport "{ 53, ${toString cfg.portal.listenPort} }" accept
-      ''}
       # Regulatory domain: required so the firmware permits beaconing in AP mode. It is already
       # the global domain from boot (modules/wifi.nix); set again in case something reset it.
       iw reg set ${config.common.wifi.regulatoryCountry} || true
@@ -190,6 +178,27 @@ let
       install -m 0600 ${apProfile} ${apProfilePath}
       nmcli connection reload
       nmcli --wait 60 connection up id ${lib.escapeShellArg apProfileName}
+      # The profile names no interface, so NetworkManager chose the radio; ask it which. Empty
+      # would mean the AP is not up after all, and the firewall openings below need the name.
+      iface="$(nmcli -g GENERAL.DEVICES connection show id ${lib.escapeShellArg apProfileName})"
+      test -n "$iface"
+      echo "connectivity-fallback: setup AP up on $iface"
+      ${lib.optionalString firewallManaged ''
+        # Open the AP service ports (DNS, DHCP, portal) on the AP interface for this setup
+        # session only, so they stay closed in normal (station-mode) operation. The rules must
+        # go into the NixOS firewall's own input-allow chain: an accept in a separate nftables
+        # table would not bypass its drop policy (every hook chain sees the packet; any drop
+        # wins). Emitted only when this host runs the nftables firewall (eval-time gate); the
+        # unit is also ordered After=nftables.service, because a mid-boot trigger can otherwise
+        # run before the nixos-fw table exists -- a runtime existence check would silently skip
+        # the openings and leave the portal unreachable for the whole session (seen on a slow
+        # TCG boot in CI). If nft fails here, the unit fails loudly instead. No teardown is
+        # needed: every setup session ends in a reboot (portal submit or the setupTimeout
+        # safety net above), and runtime rules do not survive it. Caveat: a firewall reload
+        # mid-setup wipes them for the rest of the session.
+        nft insert rule inet nixos-fw input-allow iifname "$iface" udp dport "{ 53, 67 }" accept
+        nft insert rule inet nixos-fw input-allow iifname "$iface" tcp dport "{ 53, ${toString cfg.portal.listenPort} }" accept
+      ''}
       # Bring up DHCP/DNS and the captive portal (started explicitly, ordering owned here).
       systemctl start --no-block connectivity-fallback-dnsmasq.service
       systemctl start --no-block connectivity-fallback-portal.service
@@ -219,38 +228,61 @@ let
       # `iw` (nl80211) rather than `nmcli`: the kernel's view does not depend on
       # NetworkManager's D-Bus being up, and a wedged wifi manager is precisely a moment we
       # must not misread.
-      iface=${lib.escapeShellArg cfg.interface}
+      #
+      # Every wifi interface counts, by whatever name it has: the names are udev's to give
+      # (the Pi's radio went wlan0 -> wld0 when iwd's link file went away, and a USB radio
+      # adds another), so they are listed from the kernel rather than configured.
       samples=${toString cfg.association.samples}
       interval=${toString cfg.association.intervalSeconds}
       # Held in a variable rather than written as $'\n' inline: bash does not reliably
       # apply ANSI-C quoting to the pattern of ''${var%%pat} inside double quotes.
       nl=$'\n'
 
+      # Setup mode needs a radio to beacon on. With none at all (no wifi interface, nl80211
+      # unusable, or every radio failing to answer) entering it cannot help -- it would only
+      # reboot the host every bootGrace+setupTimeout, which is the failure mode this module
+      # keeps re-learning. Fail safe: stay put, loudly.
+      no_radio() {
+        echo "connectivity-fallback: $1; NOT entering setup mode"
+        exit 0
+      }
+
       # Sampled rather than read once. Association flaps -- a roam, a scan, a driver
       # hiccup -- and a single unlucky reading at the OnBootSec deadline would otherwise
-      # cost an AP and a reboot. Any one association in the window means connected.
+      # cost an AP and a reboot. Any one association, on any interface, anywhere in the
+      # window means connected. Listed afresh each sample, so a radio that comes or goes
+      # mid-window is judged as it is.
       for i in $(seq 1 "$samples"); do
-        if ! link="$(iw dev "$iface" link 2>&1)"; then
-          # The radio itself is unusable (missing device, wrong interface name, driver
-          # gone). Setup mode needs this very device to beacon, so entering it cannot
-          # help -- it would only reboot the host every bootGrace+setupTimeout, which is
-          # the failure mode this module keeps re-learning. Fail safe: stay put, loudly.
-          echo "connectivity-fallback: cannot query $iface ($link); NOT entering setup mode"
-          exit 0
-        fi
-        case "$link" in
-          "Connected to "*)
-            # First line only: `iw ... link` follows it with SSID/freq/signal detail,
-            # and the journal line these tests grep for has to be a single line.
-            echo "connectivity-fallback: $iface associated (''${link%%"$nl"*}), nothing to do"
-            exit 0
-            ;;
-        esac
-        echo "connectivity-fallback: $iface not associated (sample $i/$samples)"
+        dev="$(iw dev 2>&1)" || no_radio "cannot list wifi interfaces ($dev)"
+        ifaces=()
+        while read -r key name _; do
+          if [ "$key" = Interface ]; then ifaces+=("$name"); fi
+        done <<< "$dev"
+        [ "''${#ifaces[@]}" -gt 0 ] || no_radio "no wifi interface"
+
+        queried=0
+        for iface in "''${ifaces[@]}"; do
+          if ! link="$(iw dev "$iface" link 2>&1)"; then
+            echo "connectivity-fallback: cannot query $iface ($link)"
+            continue
+          fi
+          queried=$((queried + 1))
+          case "$link" in
+            "Connected to "*)
+              # First line only: `iw ... link` follows it with SSID/freq/signal detail,
+              # and the journal line these tests grep for has to be a single line.
+              echo "connectivity-fallback: $iface associated (''${link%%"$nl"*}), nothing to do"
+              exit 0
+              ;;
+          esac
+        done
+        [ "$queried" -gt 0 ] || no_radio "no wifi interface answers"
+
+        echo "connectivity-fallback: not associated on ''${ifaces[*]} (sample $i/$samples)"
         [ "$i" = "$samples" ] || sleep "$interval"
       done
 
-      echo "connectivity-fallback: $iface not associated for ${toString associationWindow}s; entering setup mode"
+      echo "connectivity-fallback: no wifi interface associated for ${toString associationWindow}s; entering setup mode"
       systemctl start --no-block connectivity-fallback-setup.service
     '';
   };
@@ -262,12 +294,6 @@ in
 
   options.common.connectivityFallback = {
     enable = lib.mkEnableOption "WiFi connectivity fallback captive-portal provisioning";
-
-    interface = lib.mkOption {
-      type = lib.types.str;
-      default = "wlan0";
-      description = "Wireless interface used for both station and AP mode.";
-    };
 
     ap = {
       ssid = lib.mkOption {

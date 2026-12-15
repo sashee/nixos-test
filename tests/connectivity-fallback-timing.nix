@@ -44,9 +44,16 @@ let
   }";
 
   # The setup script drives the radio through nmcli; here there is no radio and
-  # NetworkManager never starts (see below), so nmcli just logs and succeeds.
+  # NetworkManager never starts (see below), so nmcli logs and plays NetworkManager's part
+  # with eth1 standing in for the radio: `up` puts the AP's gateway address on it (where
+  # the module's dnsmasq binds), and the device query names it. Absolute `ip`: the setup
+  # script's PATH is its own runtimeInputs.
   fakeNmcli = pkgs.writeShellScriptBin "nmcli" ''
     echo "nmcli $*" >> /tmp/nmcli.log
+    case "$*" in
+      *"connection up"*) ${pkgs.iproute2}/bin/ip addr replace 10.42.0.1/24 dev eth1 ;;
+      *GENERAL.DEVICES*) echo eth1 ;;
+    esac
     exit 0
   '';
   # `link` must answer "Not connected." explicitly rather than staying silent. The check
@@ -54,11 +61,14 @@ let
   # (see modules/connectivity-fallback.nix), so a fake that failed -- or that a future
   # `set -o pipefail`-ish change made fail -- would swallow the trigger, and the
   # safety-net-reboot assertion below would never fire while the test still looked like
-  # it was exercising the production constants. Other subcommands (`iw reg set`, from the
-  # setup script) just get logged.
+  # it was exercising the production constants. `iw dev` lists one interface (eth1, the
+  # stand-in radio), so the check has something to sample. Other subcommands (`iw reg set`,
+  # from the setup script) just get logged.
   fakeIw = pkgs.writeShellScriptBin "iw" ''
     echo "iw $*" >> /tmp/iw.log
-    if [ "''${3-}" = "link" ]; then
+    if [ "$1" = dev ] && [ -z "''${2-}" ]; then
+      printf '\tInterface eth1\n\t\ttype managed\n'
+    elif [ "''${3-}" = "link" ]; then
       echo "Not connected."
     fi
     exit 0
@@ -80,8 +90,8 @@ nixpkgs.lib.nixos.runTest {
 
     # Not enabled here: hosts/rpi5 turns it on, and the test relies on that.
     common.connectivityFallback = {
-      # eth1 exists in the VM, so the AP-side services come up cleanly; the radio
-      # is mocked as in the main test. bootGrace/setupTimeout/association all stay at
+      # eth1 exists in the VM and stands in for the radio (see the fakes), so the AP-side
+      # services come up cleanly. bootGrace/setupTimeout/association all stay at
       # PRODUCTION defaults -- that is the point of this test. The sampling loop is
       # deliberately NOT shortened: a guest blocked on `sleep 10` is idle, so icount
       # warps over it for almost no wall time, and running the real sample count is
@@ -90,7 +100,6 @@ nixpkgs.lib.nixos.runTest {
       # `systemctl start ... setup.service`, and a host with no wifi would silently
       # never enter setup mode. TimeoutStartSec is derived from the same two options,
       # so this is the test that the derivation leaves usable headroom.
-      interface = "eth1";
       tools.networkmanager = fakeNmcli;
       tools.iw = fakeIw;
     };

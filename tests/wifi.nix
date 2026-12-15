@@ -197,9 +197,9 @@ nixpkgs.lib.nixos.runTest {
       detectedDevices = lib.attrByPath [ "common" "detectedDevices" ] { enable = false; } node;
       sweeps = detectedDevices.enable && detectedDevices.wifi.enable;
     in
-    if sweeps && detectedDevices.wifi.interface != "wlan0" then
-      throw "tests/wifi.nix: detected-devices must scan wlan0, the radio under test"
-    else ''
+    # The sweep scans every wifi interface in the node's namespace, and wlan0 is the only one
+    # there: the access points' radios live in the "ap" namespace.
+    ''
       import base64
       import re
       import struct

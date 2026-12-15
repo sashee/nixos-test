@@ -65,7 +65,7 @@ in
     ../../modules/required-kernel-modules.nix
     # Same default-deny inbound firewall as the laptops (nftables backend,
     # allowPing=false + ICMP echo-drop pre-table). The iroh tunnel is unaffected;
-    # the wlan0 setup-portal ports are opened at runtime only while setup mode runs.
+    # the setup-portal ports are opened at runtime, on the AP interface, only while setup mode runs.
     ../../modules/firewall.nix
   ];
 
@@ -282,14 +282,13 @@ in
   # Second producer: the devices this host can see, on the module's default 15-minute cadence the
   # spec asks for -- the same one the metrics producer runs. The radio collectors are on because
   # this host's whole USB fault story this summer was invisible without them; the price is that
-  # every tick takes the radio off-channel for a few seconds, and wlan0 is how this host is reached.
+  # every tick takes the radio off-channel for a few seconds, and wifi is how this host is reached.
   common.detectedDevices = {
     enable = true;
     socketPath = config.services.mp-collector.socketPath;
     group = config.services.mp-collector.group;
     usb.enable = true;
     wifi.enable = true;
-    wifi.interface = "wlan0";
     bluetooth.enable = true;
   };
 
