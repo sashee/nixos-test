@@ -1,4 +1,4 @@
-{ nixpkgs, pkgs, stateVersion, machineModule, rtcOption }:
+{ nixpkgs, pkgs, stateVersion, machineModule }:
 
 # Concept test: run the module's PRODUCTION timer constants (bootGrace=5min,
 # setupTimeout=10min -- deliberately NOT overridden here) in seconds of wall time
@@ -24,18 +24,25 @@
 #
 # machineModule is the system under test: both variants pass the REAL rpi config (hosts/rpi5
 # on the Pi kernel for aarch64, on the stock kernel for x86), so the production constants
-# run against the deployed stack. `rtcOption` is a parameter rather than a literal because this node must own the
-# ONLY -rtc flag on the QEMU command line: it needs `clock=vm` (so the RTC follows the
+# run against the deployed stack. machineModule must not bring an -rtc flag of its own
+# (rpiNodeBase / rpi5X86NodeBase, not the *SystemModule variants): this node must own the
+# ONLY -rtc flag on the QEMU command line. It needs `clock=vm` (so the RTC follows the
 # virtual clock), and virtualisation.qemu.options is a list, so a node that also picked up
 # the shared `-rtc base=...` helper would emit two -rtc options whose merge order is
-# undefined. The caller therefore supplies the whole flag, including the tomorrow-10:00
-# base every test in this repo uses.
+# undefined. `rtcOption` below therefore adds clock=vm to that same helper's base, the
+# tomorrow-10:00 every test in this repo uses.
 #
 # Anything that wakes the guest periodically defeats this test: the warp only skips time
 # while the guest is idle. The rpi variant forces off common.irohSsh.failsafe for that
 # reason (see flake.nix) -- worth remembering before adding another polling unit to the
 # node.
 let
+  # lib/test-rtc-base.nix's flag with clock=vm added. Its coreutils runs on the driver's
+  # platform, which is hostPkgs (= pkgs) below.
+  rtcOption = "-rtc clock=vm,${
+    pkgs.lib.removePrefix "-rtc " (import ../lib/test-rtc-base.nix pkgs.coreutils)
+  }";
+
   # The setup script drives the radio through nmcli; here there is no radio and
   # NetworkManager never starts (see below), so nmcli just logs and succeeds.
   fakeNmcli = pkgs.writeShellScriptBin "nmcli" ''
@@ -71,8 +78,8 @@ nixpkgs.lib.nixos.runTest {
     systemd.services.NetworkManager.wantedBy = lib.mkForce [ ];
     systemd.services.NetworkManager-wait-online.wantedBy = lib.mkForce [ ];
 
+    # Not enabled here: hosts/rpi5 turns it on, and the test relies on that.
     common.connectivityFallback = {
-      enable = true;
       # eth1 exists in the VM, so the AP-side services come up cleanly; the radio
       # is mocked as in the main test. bootGrace/setupTimeout/association all stay at
       # PRODUCTION defaults -- that is the point of this test. The sampling loop is
@@ -94,8 +101,8 @@ nixpkgs.lib.nixos.runTest {
       "-machine accel=tcg"
       # Guest clock from instruction count; warp over idle instead of sleeping.
       "-icount shift=0,sleep=off"
-      # RTC follows the virtual clock; base per repo convention (see testRtcBase). Supplied
-      # by the caller so this stays the only -rtc on the command line (see header).
+      # RTC follows the virtual clock; base per repo convention. The only -rtc on the
+      # command line (see header).
       rtcOption
     ];
 

@@ -190,8 +190,8 @@ nixpkgs.lib.nixos.runTest {
       "test-wait-associated.service"
     ];
 
+    # Not enabled here: hosts/rpi5 turns it on, and the test relies on that.
     common.connectivityFallback = {
-      enable = true;
       # Shortened (see header); safe on slow boots because nothing driver-side
       # races the timer (see the slow-boot proofing note above). setupTimeout
       # must outlast boot #1's whole phone choreography (scan/associate/DHCP/
