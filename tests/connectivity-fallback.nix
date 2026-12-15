@@ -105,37 +105,28 @@ nixpkgs.lib.nixos.runTest {
 
     networking.hostName = "nixos-rpi5";
 
-    # Three virtual radios: phy0/wlan0 stays with the machine's NetworkManager;
-    # phy1/wlan1 goes to the "phone" netns and phy2/wlan2 to the "home" netns.
-    boot.kernelModules = [ "mac80211_hwsim" ];
-    boot.extraModprobeConfig = "options mac80211_hwsim radios=3";
+    # Three virtual radios (tests/nm-wifi-node.nix): wlan0 stays with the machine's
+    # NetworkManager; wlan1 is the phone's, wlan2 the home router's.
+    testHwsim.netnsOf = { wlan1 = "phone"; wlan2 = "home"; };
 
-    # On every boot, ahead of NetworkManager and its wpa_supplicant: the phone's and
-    # the home router's radios leave the machine's namespace before NetworkManager
-    # can claim them (moving a radio is a wlan "remove" uevent, which nixpkgs' udev
-    # rule answers by restarting wpa_supplicant -- mid-setup-mode, that would take
-    # the AP down), and the phone gets its LAN: a veth pair into its netns, so it
-    # can also probe the machine like a wired neighbor (192.168.99.1 = machine,
-    # .2 = phone). NetworkManager's udev rules leave veth devices unmanaged.
-    systemd.services.test-radios = {
+    # On every boot, once the radios are in place and still ahead of NetworkManager: the
+    # phone gets its LAN, a veth pair into its netns, so it can also probe the machine like
+    # a wired neighbor (192.168.99.1 = machine, .2 = phone), and the home router's radio its
+    # address. NetworkManager's udev rules leave veth devices unmanaged.
+    systemd.services.test-lan = {
       wantedBy = [ "multi-user.target" ];
+      requires = [ "test-radios.service" ];
+      after = [ "test-radios.service" ];
       before = [ "NetworkManager.service" "wpa_supplicant.service" ];
-      path = [ pkgs.iproute2 pkgs.iw pkgs.coreutils ];
+      path = [ pkgs.iproute2 ];
       serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
       script = ''
-        while [ ! -e /sys/class/net/wlan2 ]; do sleep 0.2; done
-        ip netns add phone
-        iw phy "$(cat /sys/class/net/wlan1/phy80211/name)" set netns name phone
-        ip netns exec phone ip link set wlan1 up
         ip link add lan0 type veth peer name lan1
         ip link set lan1 netns phone
         ip addr replace 192.168.99.1/24 dev lan0
         ip link set lan0 up
         ip netns exec phone ip addr replace 192.168.99.2/24 dev lan1
         ip netns exec phone ip link set lan1 up
-        ip netns add home
-        iw phy "$(cat /sys/class/net/wlan2/phy80211/name)" set netns name home
-        ip netns exec home ip link set wlan2 up
         ip netns exec home ip addr replace 192.168.77.1/24 dev wlan2
       '';
     };
@@ -149,8 +140,8 @@ nixpkgs.lib.nixos.runTest {
     # the marker on the persistent disk during boot #2 -> no home wifi at all.
     systemd.services.home-router = {
       wantedBy = [ "multi-user.target" ];
-      requires = [ "test-radios.service" ];
-      after = [ "test-radios.service" ];
+      requires = [ "test-lan.service" ];
+      after = [ "test-lan.service" ];
       unitConfig.ConditionPathExists = "!${noHomeRouter}";
       serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
       script = ''
@@ -219,7 +210,7 @@ nixpkgs.lib.nixos.runTest {
     machine.start()
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("NetworkManager.service")
-    machine.wait_for_unit("test-radios.service")
+    machine.wait_for_unit("test-lan.service")
 
     with subtest("sanity: the LAN veth carries traffic (phone reachable from machine)"):
         machine.succeed(

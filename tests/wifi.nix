@@ -137,31 +137,26 @@ nixpkgs.lib.nixos.runTest {
       networking.hostName = "wifi-test";
       system.stateVersion = stateVersion;
 
-      boot.kernelModules = [ "mac80211_hwsim" ];
-      boot.extraModprobeConfig = "options mac80211_hwsim radios=3";
+      # Three virtual radios (tests/nm-wifi-node.nix): wlan0 stays with NetworkManager, the
+      # access points' wlan1 and wlan2 share one namespace.
+      testHwsim.netnsOf = { wlan1 = "ap"; wlan2 = "ap"; };
 
       environment.systemPackages = [ pkgs.iw pkgs.ethtool pkgs.tcpdump testAp ];
 
-      # On every boot, ahead of NetworkManager: the access point radios leave its namespace
-      # before it can claim them, wlan0 is in the power-save state real hardware boots with
-      # (hwsim comes up with it off, real chips with it on, and an "off" the radio started with
-      # would pass without NetworkManager doing anything), the recordings are running before its
-      # first frame, TestNet is on the air and the profiles are where it loads known networks.
-      # wpa_supplicant too: moving a radio is a wlan "remove" uevent, and nixpkgs' udev rule
-      # answers that with a try-restart that kills a wpa_supplicant still in its start-up.
+      # On every boot, once the access point radios are in the "ap" namespace and still ahead of
+      # NetworkManager: wlan0 is in the power-save state real hardware boots with (hwsim comes up
+      # with it off, real chips with it on, and an "off" the radio started with would pass without
+      # NetworkManager doing anything), the recordings are running before its first frame, TestNet
+      # is on the air and the profiles are where it loads known networks.
       systemd.services.test-wifi-setup = {
         wantedBy = [ "multi-user.target" ];
+        requires = [ "test-radios.service" ];
+        after = [ "test-radios.service" ];
         before = [ "NetworkManager.service" "wpa_supplicant.service" ];
         path = [ pkgs.coreutils pkgs.gnugrep pkgs.iproute2 pkgs.iw pkgs.systemd testAp ];
         serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
         script = ''
-          while [ ! -e /sys/class/net/wlan2 ]; do sleep 0.2; done
           iw dev wlan0 set power_save on
-          ip netns add ap
-          for i in wlan1 wlan2; do
-            iw phy "$(cat /sys/class/net/$i/phy80211/name)" set netns name ap
-            ip netns exec ap ip link set "$i" up
-          done
           install -d /run/test-wifi
 
           # Everything on the medium but beacons; and per network, the traffic that carries the
