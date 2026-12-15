@@ -468,7 +468,9 @@ fn wifi_records(iw: &Path, interface: &str) -> Vec<Record> {
     // MAC). An active `iw` scan bypasses the wifi manager and probes from whatever address the
     // netdev holds -- the permanent one before the first association. Measured on the Pi it also
     // heard more BSSes than an active sweep: brcmfmac dwells 120 ms per channel passively against
-    // 40 ms actively, and a beacon comes every ~102 ms.
+    // 40 ms actively, and a beacon comes every ~102 ms. A real sweep at all because `scan dump`,
+    // though free, reads the kernel's BSS cache: only what the wifi manager last scanned, for 30 s,
+    // so it cannot answer what else is audible.
     let started = Instant::now();
     let scanned = output(iw, &["dev", interface, "scan", "passive"]);
     let duration_ms = started.elapsed().as_millis() as i64;
@@ -488,8 +490,7 @@ fn wifi_records(iw: &Path, interface: &str) -> Vec<Record> {
     scan = scan
         .with_field("ran", Value::Bool(true))
         .with_field("skipped_reason", Value::Null)
-        // Always a real sweep: `scan dump` would be free, but the kernel's BSS cache holds only what
-        // the wifi manager last scanned, for 30 s, so it cannot answer what else is audible.
+        // No probe requests sent: the `passive` argument above.
         .with_field("passive", Value::Bool(true))
         .with_field("duration_ms", Value::Int(duration_ms))
         .with_field("bss_count", Value::Int(bsses.len() as i64));
