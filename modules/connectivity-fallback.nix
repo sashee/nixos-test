@@ -173,8 +173,9 @@ let
         nft insert rule inet nixos-fw input-allow iifname "${cfg.interface}" udp dport "{ 53, 67 }" accept
         nft insert rule inet nixos-fw input-allow iifname "${cfg.interface}" tcp dport "{ 53, ${toString cfg.portal.listenPort} }" accept
       ''}
-      # Regulatory domain: required so the firmware permits beaconing in AP mode.
-      iw reg set ${cfg.regulatoryCountry} || true
+      # Regulatory domain: required so the firmware permits beaconing in AP mode. It is already
+      # the global domain from boot (modules/wifi.nix); set again in case something reset it.
+      iw reg set ${config.common.wifi.regulatoryCountry} || true
       # Materialize the AP profile (regenerated from the store) and bring it up: the radio
       # leaves station mode and starts the WPA2 (open-in-practice) AP with the gateway
       # address on it. `up` returns once the AP is running, so dnsmasq below binds to an
@@ -261,12 +262,6 @@ in
       type = lib.types.str;
       default = "wlan0";
       description = "Wireless interface used for both station and AP mode.";
-    };
-
-    regulatoryCountry = lib.mkOption {
-      type = lib.types.str;
-      default = "HU";
-      description = "ISO alpha-2 regulatory country, set from boot (kernel parameter) and again before beaconing. Required for AP beaconing.";
     };
 
     ap = {
@@ -361,11 +356,6 @@ in
     ];
 
     environment.systemPackages = [ cfg.tools.iw ];
-
-    # The regulatory domain from the first moment the radio exists, for station mode as much
-    # as for the AP (the setup script sets it again before beaconing). iwd used to set it from
-    # its own Country= at startup; NetworkManager has no such setting.
-    boot.kernelParams = [ "cfg80211.ieee80211_regdom=${cfg.regulatoryCountry}" ];
 
     # No static firewall openings: the setup script inserts session-scoped accepts for
     # the AP service ports into the running nixos-fw ruleset, so in normal (station

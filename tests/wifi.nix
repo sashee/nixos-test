@@ -16,6 +16,8 @@
 #     NetworkManager starts, so a single frame carrying the permanent MAC -- a probe request, an
 #     authentication, anything -- fails the test.
 #
+# First, before any network: the global regulatory domain is HU, as the node's kernel reports it.
+#
 # The run: join TestNet (power save off, a non-permanent MAC, both leases); power save is forced
 # back on with the connection down and NetworkManager turns it off again on reconnect (the
 # same MAC again); TestNet goes away and OtherNet appears, and the node follows it by itself with
@@ -375,6 +377,17 @@ nixpkgs.lib.nixos.runTest {
           devices = machine.succeed("LC_ALL=C nmcli -t -f DEVICE,TYPE,STATE device")
           assert re.search(r"^wlan0:wifi:(?!unmanaged)", devices, re.M), devices
           machine.fail("systemctl is-active iwd.service")
+
+      with subtest("the global regulatory domain is HU, from a modprobe.d option"):
+          # Read back from the kernel instead of the config, so it fails if the option no longer
+          # applies (cfg80211 built into the kernel) or regulatory.db is missing (stays on 00).
+          # Waited for: cfg80211 applies the domain asynchronously after it loads.
+          machine.wait_until_succeeds(
+              "iw reg get | grep -x -A1 global | grep -q '^country HU:'", timeout=60
+          )
+          # And from modprobe.d, not the kernel command line: modprobe applies
+          # `cfg80211.<option>=` from there too, which would pass the check above as well.
+          machine.fail("grep -q ieee80211_regdom /proc/cmdline")
 
       machine.wait_for_unit("multi-user.target")
       perm = permanent_mac("wlan0")
