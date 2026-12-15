@@ -325,10 +325,15 @@ nixpkgs.lib.nixos.runTest {
         machine.wait_for_unit("NetworkManager.service")
         machine.succeed('[ "$(stat -c %a ${homeProfile})" = 600 ]')
         fields = machine.succeed(
-            "nmcli -s -g 802-11-wireless.ssid,802-11-wireless-security.psk,connection.autoconnect "
-            "connection show HomeNet"
+            "nmcli -g 802-11-wireless.ssid,connection.autoconnect connection show HomeNet"
         ).split()
-        assert fields == ["HomeNet", "${homePsk}", "yes"], fields
+        assert fields == ["HomeNet", "yes"], fields
+        # The password from the keyfile, not `nmcli -s`: NetworkManager answers each GetSecrets
+        # with an Updated signal, libnm answers that by re-fetching the profile without secrets
+        # over the ones nmcli just merged, and when the reply lands first nmcli prints an empty
+        # psk and exits 0 (~10% of reads, NetworkManager 1.56).
+        psk = machine.succeed("sed -n 's/^psk=//p' ${homeProfile}").strip()
+        assert psk == "${homePsk}", psk
         machine.fail("nmcli connection show ${ssid}")
 
     with subtest("boot #2: the boot-time home router is up"):
@@ -427,7 +432,10 @@ nixpkgs.lib.nixos.runTest {
         submit("ssid=Twice&psk=secondpass2", 200)
         names = machine.succeed("nmcli -g NAME connection show").split("\n")
         assert names.count("Twice") == 1, names
-        psk = machine.succeed("nmcli -s -g 802-11-wireless-security.psk connection show Twice").strip()
+        # From the keyfile, as on boot #2 (`nmcli -s` can print an empty psk).
+        psk = machine.succeed(
+            "sed -n 's/^psk=//p' /etc/NetworkManager/system-connections/Twice.nmconnection"
+        ).strip()
         assert psk == "secondpass2", psk
 
         # NetworkManager refusing the profile: an error page, and no reboot -- the session
