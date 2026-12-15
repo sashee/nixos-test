@@ -10,3 +10,6 @@
 * DHCP identifiers (client ID, DUID, IAID, vendor class) are randomized per network or not sent
     * IAID can be 0 instead
     * hostname for DHCP is not sent
+* global regulatory domain is set to HU
+    * using a modprobe.d option
+        * a test has to check that the setting is effective so that if the module becomes built-in there is early detection
