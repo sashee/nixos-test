@@ -1,7 +1,7 @@
 # Spec: spec/features/wifi.md, on every host -- NetworkManager; power save is off; a random MAC
 # per SSID, the same on every connection to that network; scans never show the permanent MAC;
-# DHCP sends no identifier that links one network to another, and no hostname. Guarded by the
-# <host>-wifi checks.
+# DHCP sends no identifier that links one network to another, and no hostname; the global
+# regulatory domain is HU. Guarded by the <host>-wifi checks.
 #
 # Why not iwd (which rpi5 ran until 2026-12): its per-network MAC is applied with the interface
 # up wherever the driver allows it, and dhcpcd only re-reads the hardware address of an interface
@@ -14,8 +14,30 @@
 # then stops autoconnecting that network until a reboot -- a router still starting up or a marginal
 # signal is enough to cause it. On the Pi the connectivity watchdog's reboot bounds that to ~3h.
 # It never happened in 24 days of the Pi's iwd journal (every boot joined first time).
+{ config, lib, ... }:
 {
-  networking.networkmanager = {
+  options.common.wifi.regulatoryCountry = lib.mkOption {
+    type = lib.types.strMatching "[A-Z]{2}";
+    default = "HU";
+    description = ''
+      ISO 3166 alpha-2 country of the global wireless regulatory domain. Set at boot through
+      a modprobe.d option; also read by connectivity-fallback before it starts beaconing.
+    '';
+  };
+
+  # A modprobe.d option per the spec, not the kernel command line. It only takes effect while
+  # cfg80211 is a loadable module, which is true on every host's kernel today. If a kernel ever
+  # builds it in, the option is ignored without an error. The <host>-wifi checks read the
+  # effective domain back from the kernel to catch that.
+  config.boot.extraModprobeConfig = ''
+    options cfg80211 ieee80211_regdom=${config.common.wifi.regulatoryCountry}
+  '';
+  # Without regulatory.db, cfg80211 cannot apply that domain and stays on 00 (world). Every
+  # host already turns this on through enableRedistributableFirmware; stated here because the
+  # domain depends on it.
+  config.hardware.wirelessRegulatoryDatabase = true;
+
+  config.networking.networkmanager = {
     enable = true;
 
     # The global default for every profile that leaves wifi.powersave at "default" -- i.e. every
