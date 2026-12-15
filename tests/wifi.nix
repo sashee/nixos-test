@@ -3,11 +3,12 @@
 # spec/features/wifi.md on a real radio stack (mac80211_hwsim), against the host config's own
 # NetworkManager -- every host's, per the spec, which the test asserts before anything else.
 #
-# Three radios: wlan0 stays with NetworkManager; wlan1 and wlan2 move into an "ap" network
-# namespace and serve two WPA2 networks the node knows, TestNet and OtherNet, each with DHCPv4,
-# router advertisements and stateful DHCPv6 (dnsmasq) -- one at a time, so which network the node
-# joins is the test's choice rather than NetworkManager's ranking. Everything the node is judged
-# on is read from the outside, as a network would see it:
+# Five radios: wlan0 stays with NetworkManager; wlan1..wlan4 move into an "ap" network namespace
+# and serve four WPA2 networks the node knows: TestNet and OtherNet, each with DHCPv4, router
+# advertisements and stateful DHCPv6 (dnsmasq), and the single-stack V6Net (advertisements and
+# DHCPv6 only) and V4Net (DHCPv4 only). One at a time, so which network the node joins is the
+# test's choice rather than NetworkManager's ranking. Everything the node is judged on is read
+# from the outside, as a network would see it:
 #
 #   - its MAC, from the access point's station table;
 #   - its DHCP identity, from the client's own DHCPv4/DHCPv6 messages captured on the access
@@ -22,7 +23,10 @@
 # back on with the connection down and NetworkManager turns it off again on reconnect (the
 # same MAC again); TestNet goes away and OtherNet appears, and the node follows it by itself with
 # a different MAC; back to TestNet, the first MAC again; DHCP is checked across the two networks;
-# then a real reboot, and TestNet still sees the first MAC.
+# the node follows V6Net and then V4Net and holds each with the one family it offers -- past
+# NetworkManager's wait for the other (spec/features/system: IPv6-only and IPv4-only networks
+# must work; iwd's own DHCP was ruled out for dropping a network without DHCPv4); then a real
+# reboot, and TestNet still sees the first MAC.
 #
 # On rpi5 the detected-devices producer also sweeps the band, bypassing NetworkManager. It runs
 # here against the real radio while wlan0 holds its permanent address (as at boot, before the
@@ -35,9 +39,13 @@
 let
   inherit (nixpkgs) lib;
 
+  # v4/v6: the network's prefix in that family, or null where it offers none -- the two
+  # single-stack networks are spec/features/system's "IPv6-only networks and IPv4-only networks".
   networks = [
     { ssid = "TestNet"; iface = "wlan1"; channel = 1; v4 = "192.168.50"; v6 = "fd50"; passphrase = "testnet12345"; }
     { ssid = "OtherNet"; iface = "wlan2"; channel = 11; v4 = "192.168.51"; v6 = "fd51"; passphrase = "othernet12345"; }
+    { ssid = "V6Net"; iface = "wlan3"; channel = 6; v4 = null; v6 = "fd52"; passphrase = "v6net12345"; }
+    { ssid = "V4Net"; iface = "wlan4"; channel = 3; v4 = "192.168.53"; v6 = null; passphrase = "v4net12345"; }
   ];
   byName = lib.listToAttrs (map (net: lib.nameValuePair net.ssid net) networks);
 
@@ -68,7 +76,9 @@ let
     pid-file=/run/test-wifi/dnsmasq.pid
   '' + lib.concatMapStrings (net: ''
     interface=${net.iface}
+  '' + lib.optionalString (net.v4 != null) ''
     dhcp-range=${net.v4}.100,${net.v4}.199,1h
+  '' + lib.optionalString (net.v6 != null) ''
     dhcp-range=${net.v6}::100,${net.v6}::1ff,64,1h
   '') networks);
 
@@ -111,7 +121,7 @@ nixpkgs.lib.nixos.runTest {
         export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.gnugrep pkgs.iproute2 pkgs.iw pkgs.systemd ]}
         case "$2" in
         ${lib.concatMapStrings (net: ''
-          ${net.ssid}) iface=${net.iface} conf=${hostapdConf net} v4=${net.v4} v6=${net.v6} ;;
+          ${net.ssid}) iface=${net.iface} conf=${hostapdConf net} v4=${toString net.v4} v6=${toString net.v6} ;;
         '') networks}
           *) echo "test-ap: unknown network $2" >&2; exit 1 ;;
         esac
@@ -123,8 +133,9 @@ nixpkgs.lib.nixos.runTest {
               && ip netns exec ap ip link show "$iface" | grep -q 'state UP'; do
               sleep 0.2
             done
-            ip netns exec ap ip addr replace "$v4.1/24" dev "$iface"
-            ip netns exec ap ip -6 addr replace "$v6::1/64" dev "$iface" nodad
+            # Only the families the network offers (empty: none of that family).
+            if [ -n "$v4" ]; then ip netns exec ap ip addr replace "$v4.1/24" dev "$iface"; fi
+            if [ -n "$v6" ]; then ip netns exec ap ip -6 addr replace "$v6::1/64" dev "$iface" nodad; fi
             ;;
           down) systemctl stop "test-hostapd-$iface" ;;
           *) echo "test-ap: up|down <network>" >&2; exit 1 ;;
@@ -137,9 +148,9 @@ nixpkgs.lib.nixos.runTest {
       networking.hostName = "wifi-test";
       system.stateVersion = stateVersion;
 
-      # Three virtual radios (tests/nm-wifi-node.nix): wlan0 stays with NetworkManager, the
-      # access points' wlan1 and wlan2 share one namespace.
-      testHwsim.netnsOf = { wlan1 = "ap"; wlan2 = "ap"; };
+      # Five virtual radios (tests/nm-wifi-node.nix): wlan0 stays with NetworkManager, the
+      # access points' wlan1..wlan4 share one namespace.
+      testHwsim.netnsOf = lib.genAttrs [ "wlan1" "wlan2" "wlan3" "wlan4" ] (_: "ap");
 
       environment.systemPackages = [ pkgs.iw pkgs.ethtool pkgs.tcpdump testAp ];
 
@@ -201,10 +212,12 @@ nixpkgs.lib.nixos.runTest {
     # there: the access points' radios live in the "ap" namespace.
     ''
       import base64
+      import json
       import re
       import struct
+      import time
 
-      NETWORKS = ${builtins.toJSON byName}
+      NETWORKS = json.loads(r'${builtins.toJSON byName}')
 
 
       def power_save():
@@ -364,6 +377,47 @@ nixpkgs.lib.nixos.runTest {
           return base64.b64decode(machine.succeed(f"base64 -w0 {path}"))
 
 
+      # NetworkManager waits 45s for DHCPv4 (ipv4.dhcp-timeout) and, separately, for router
+      # advertisements; a family that never answers must not take the connection down with it.
+      # Held past both before judging.
+      SINGLE_STACK_HOLD = 75
+
+
+      def nm_connected():
+          # The numeric state: the laptops' Hungarian locale translates its name.
+          return machine.succeed("nmcli -g GENERAL.STATE device show wlan0").startswith("100")
+
+
+      def holds_single_stack(ssid):
+          """Joined by itself and still connected past NetworkManager's wait for the missing
+          family, with the offered family's address and default route and none of the other's."""
+          net = NETWORKS[ssid]
+          wait_joined(ssid)
+          joined = time.monotonic()
+          if net["v4"]:
+              machine.wait_until_succeeds(
+                  f"ip -4 addr show dev wlan0 | grep -Eq 'inet {net['v4']}\\.1[0-9]{{2}}/24'", timeout=120)
+              machine.wait_until_succeeds("ip -4 route show default dev wlan0 | grep -q .", timeout=60)
+          if net["v6"]:
+              machine.wait_until_succeeds(
+                  f"ip -6 addr show dev wlan0 | grep -Eq 'inet6 {net['v6']}::1[0-9a-f]{{2}}/128'", timeout=120)
+              machine.wait_until_succeeds("ip -6 route show default dev wlan0 | grep -q .", timeout=60)
+          time.sleep(max(0, SINGLE_STACK_HOLD - (time.monotonic() - joined)))
+
+          # One unbroken association since the join, as the access point counts it: a
+          # disconnect and rejoin inside the hold would restart this.
+          dump = machine.succeed(f"ip netns exec ap iw dev {net['iface']} station dump")
+          held = re.search(r"connected time:\s+(\d+) seconds", dump)
+          assert held and int(held.group(1)) >= SINGLE_STACK_HOLD - 5, dump
+          assert nm_connected(), machine.succeed("nmcli device show wlan0")
+          if not net["v4"]:
+              machine.fail("ip -4 addr show dev wlan0 | grep -q 'inet '")
+              machine.fail("ip -4 route show default dev wlan0 | grep -q .")
+          if not net["v6"]:
+              machine.fail("ip -6 addr show dev wlan0 scope global | grep -q inet6")
+              machine.fail("ip -6 route show default dev wlan0 | grep -q .")
+
+
       # --- the run ------------------------------------------------------------------------------
 
       with subtest("the wifi manager is NetworkManager"):
@@ -425,7 +479,7 @@ nixpkgs.lib.nixos.runTest {
           assert station("TestNet") == test_mac, (station("TestNet"), test_mac)
 
       with subtest("DHCP: no identifier links the two networks, and no hostname is sent"):
-          seen = {ssid: identity(captured(ssid)) for ssid in NETWORKS}
+          seen = {ssid: identity(captured(ssid)) for ssid in ("TestNet", "OtherNet")}
           for ssid, (ids, named, counts) in seen.items():
               assert counts["v4"] > 0 and counts["v6"] > 0, (ssid, counts)
               assert not named, (ssid, named)
@@ -455,6 +509,21 @@ nixpkgs.lib.nixos.runTest {
               assert own in fields.get("ndp lladdr", set()), (ssid, fields)
               leaks = {(f, v) for f, v in seen if v in (perm.replace(":", ""), eui64(perm).hex())}
               assert not leaks, (ssid, leaks)
+
+      with subtest("an IPv6-only network: joined and held without DHCPv4"):
+          machine.succeed("test-ap up V6Net")
+          machine.succeed("test-ap down TestNet")
+          holds_single_stack("V6Net")
+
+      with subtest("an IPv4-only network: joined and held without router advertisements"):
+          machine.succeed("test-ap up V4Net")
+          machine.succeed("test-ap down V6Net")
+          holds_single_stack("V4Net")
+          # Back where the rest of the run expects the node.
+          machine.succeed("test-ap up TestNet")
+          machine.succeed("test-ap down V4Net")
+          wait_joined("TestNet")
+          assert station("TestNet") == test_mac, (station("TestNet"), test_mac)
 
     '' + lib.optionalString sweeps ''
 
