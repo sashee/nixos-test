@@ -45,7 +45,6 @@ struct Options {
     resource_attributes: Vec<(String, Value)>,
     dry_run: bool,
     usb_devices_root: Option<PathBuf>,
-    wifi_interface: Option<String>,
     iw: Option<PathBuf>,
     bluetooth_adapter: String,
     bluetooth_sysfs_root: PathBuf,
@@ -62,8 +61,8 @@ usage: detected-devices [options]
   --socket PATH             receiver unix socket (default: /run/monitoring-platform/monitoring-platform.sock)
   --resource-attr KEY=VALUE resource attribute to attach to every record; repeatable
   --usb-devices-root PATH   usb devices directory; without it no usb records
-  --wifi-interface NAME     interface to scan; without it no wifi records
-  --iw PATH                 iw binary; without it no wifi records
+  --iw PATH                 iw binary, scanning on every wifi interface it lists; without it no wifi
+                            records
   --bluetooth-adapter NAME  hci adapter to scan on (default: hci0)
   --bluetooth-sysfs-root PATH  where adapters appear (default: /sys/class/bluetooth)
   --btmon PATH              btmon binary; without it no ble records
@@ -83,7 +82,6 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
         resource_attributes: Vec::new(),
         dry_run: false,
         usb_devices_root: None,
-        wifi_interface: None,
         iw: None,
         bluetooth_adapter: "hci0".to_owned(),
         bluetooth_sysfs_root: PathBuf::from("/sys/class/bluetooth"),
@@ -115,7 +113,6 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
             "--usb-devices-root" => {
                 options.usb_devices_root = Some(PathBuf::from(value("--usb-devices-root")?))
             }
-            "--wifi-interface" => options.wifi_interface = Some(value("--wifi-interface")?),
             "--iw" => options.iw = Some(PathBuf::from(value("--iw")?)),
             "--bluetooth-adapter" => options.bluetooth_adapter = value("--bluetooth-adapter")?,
             "--bluetooth-sysfs-root" => {
@@ -444,16 +441,27 @@ fn usb_port_records(usb_devices_root: &Path) -> Vec<Record> {
 // ---------------------------------------------------------------------------------------------
 // WiFi
 
-/// One `wifi_scan` plus one `wifi_bss` per BSS heard.
+/// The records of every wifi interface `iw dev` lists; none when it lists none, or cannot run.
+fn wifi_records(iw: &Path) -> Vec<Record> {
+    let Some(dev) = output(iw, &["dev"]) else {
+        return Vec::new();
+    };
+    wifi::interfaces(&dev)
+        .iter()
+        .flat_map(|interface| interface_records(iw, &dev, interface))
+        .collect()
+}
+
+/// One `wifi_scan` plus one `wifi_bss` per BSS heard, for one interface.
 ///
 /// The scan record is emitted whether or not the sweep ran, because zero BSS rows otherwise cannot
 /// be told apart from a skipped scan, a refused one, or a broken collector.
-fn wifi_records(iw: &Path, interface: &str) -> Vec<Record> {
+fn interface_records(iw: &Path, dev: &str, interface: &str) -> Vec<Record> {
     let mut scan = Record::new("detected-devices.wifi_scan").with_attr("interface", Value::str(interface));
 
     // A radio serving the fallback AP cannot leave its channel, so this is a skip rather than a
     // failure: attempting it would drop the AP the host is reachable through.
-    let blocked = output(iw, &["dev"]).and_then(|dev| wifi::scan_blocked_reason(&dev, interface));
+    let blocked = wifi::scan_blocked_reason(dev, interface);
     if let Some(reason) = blocked {
         return vec![scan
             .with_field("ran", Value::Bool(false))
@@ -719,8 +727,8 @@ fn run(options: Options) -> Result<(), String> {
         records.extend(usb_records(root));
         records.extend(usb_port_records(root));
     }
-    if let (Some(iw), Some(interface)) = (&options.iw, &options.wifi_interface) {
-        records.extend(wifi_records(iw, interface));
+    if let Some(iw) = &options.iw {
+        records.extend(wifi_records(iw));
     }
     records.extend(ble_records(&options));
 

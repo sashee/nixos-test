@@ -18,14 +18,19 @@ let
   # two bands would be indistinguishable by SSID, which is why the record is per-BSS.
   fakeIw = pkgs.writeShellScriptBin "iw" ''
     if [[ "$1" == "dev" && -z "''${2:-}" ]]; then
-      # `iw dev` with no interface: the type line is what decides whether a scan is possible.
-      printf 'phy#0\n\tInterface wlan0\n\t\tifindex 3\n\t\ttype managed\n'
+      # `iw dev` with no interface: every wifi interface, each with the type line that decides
+      # whether it can scan. As on the Pi under NetworkManager -- the onboard radio under its udev
+      # name (not wlan0) next to wpa_supplicant's P2P device, which is no network interface -- plus
+      # a second radio serving an AP, which has to be skipped rather than scanned.
+      printf 'phy#1\n\tInterface wlan1\n\t\tifindex 5\n\t\ttype AP\n'
+      printf 'phy#0\n\tUnnamed/non-netdev interface\n\t\twdev 0x2\n\t\ttype P2P-device\n'
+      printf '\tInterface wld0\n\t\tifindex 3\n\t\twdev 0x1\n\t\ttype managed\n'
       exit 0
     fi
     # Only a passive sweep answers: an active one would probe from the host's own address.
-    if [[ "$2" == "wlan0" && "$3" == "scan" && "''${4:-}" == "passive" && -z "''${5:-}" ]]; then
+    if [[ "$2" == "wld0" && "$3" == "scan" && "''${4:-}" == "passive" && -z "''${5:-}" ]]; then
       cat <<'SCAN'
-    BSS 08:3f:bc:ea:39:41(on wlan0) -- associated
+    BSS 08:3f:bc:ea:39:41(on wld0) -- associated
     	last seen: 23960.665s [boottime]
     	freq: 2437.0
     	beacon interval: 100 TUs
@@ -40,7 +45,7 @@ let
     	HT operation:
     		 * STA channel width: 20 MHz
     	WPS:	 * Version: 1.0
-    BSS 94:04:e3:80:42:30(on wlan0)
+    BSS 94:04:e3:80:42:30(on wld0)
     	freq: 5180.0
     	signal: -72.00 dBm
     	last seen: 120 ms ago
@@ -51,7 +56,7 @@ let
     	HT capabilities:
     	VHT capabilities:
     		 * STA channel width: 80 MHz
-    BSS aa:bb:cc:dd:ee:ff(on wlan0)
+    BSS aa:bb:cc:dd:ee:ff(on wld0)
     	freq: 2412.0
     	signal: -91.00 dBm
     	last seen: 400 ms ago
@@ -367,10 +372,20 @@ nixpkgs.lib.nixos.runTest {
         nested = by_attr(measurements, "detected-devices.usb_port", "port", "3-2-port1")
         assert nested[0]["attributes"]["record.attributes.path"] == "3-2.1", nested
 
+    with subtest("every wifi interface gets a scan record, whatever it is called"):
+        # One per network interface `iw dev` lists -- the P2P device is none -- and the radio
+        # serving an AP is skipped rather than scanned.
+        scans = {
+            s["attributes"]["record.attributes.interface"]: s["body"]
+            for s in of_type(measurements, "detected-devices.wifi_scan")
+        }
+        assert sorted(scans) == ["wlan1", "wld0"], scans
+        ap = scans["wlan1"]
+        assert ap["ran"] is False and ap["skipped_reason"] == "ap-mode", ap
+        assert ap["bss_count"] is None, ap
+
     with subtest("the wifi scan records that it ran, and how long it took"):
-        scan = of_type(measurements, "detected-devices.wifi_scan")
-        assert len(scan) == 1, scan
-        body = scan[0]["body"]
+        body = scans["wld0"]
         assert body["ran"] is True, body
         assert body["skipped_reason"] is None, body
         # A real, passive sweep: the fake iw answers nothing else.

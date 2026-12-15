@@ -9,7 +9,7 @@
 #     firewall checks: with the default-deny firewall module active, the AP
 #     service ports must be unreachable in station mode even with listeners
 #     bound, and reachable only while setup mode runs (the setup script inserts
-#     session-scoped nixos-fw accepts, iifname-scoped to wlan0);
+#     session-scoped nixos-fw accepts, iifname-scoped to the AP interface);
 #   * over the air it provisions the machine like a phone would: associates with
 #     passphrase == SSID, gets a DHCP lease through the firewall accepts, walks
 #     captive DNS -> redirect -> portal, and submits home-wifi credentials.
@@ -105,9 +105,18 @@ nixpkgs.lib.nixos.runTest {
 
     networking.hostName = "nixos-rpi5";
 
-    # Three virtual radios (tests/nm-wifi-node.nix): wlan0 stays with the machine's
+    # Three virtual radios (tests/nm-wifi-node.nix): the first stays with the machine's
     # NetworkManager; wlan1 is the phone's, wlan2 the home router's.
     testHwsim.netnsOf = { wlan1 = "phone"; wlan2 = "home"; };
+
+    # The machine's radio is not called wlan0, as on the Pi: there udev's onboard naming
+    # calls it wld0 (from the devicetree alias), and a module that assumed wlan0 silently
+    # never entered setup mode. hwsim radios are virtual and get no onboard name, so the
+    # rename is explicit here; the module must find the radio by whatever name it has.
+    systemd.network.links."10-test-station-name" = {
+      matchConfig.OriginalName = "wlan0";
+      linkConfig.Name = "wld0";
+    };
 
     # On every boot, once the radios are in place and still ahead of NetworkManager: the
     # phone gets its LAN, a veth pair into its netns, so it can also probe the machine like
@@ -157,7 +166,7 @@ nixpkgs.lib.nixos.runTest {
     # Boot #2 determinism: "home router up" is not "machine associated" --
     # NetworkManager still has to scan and join after boot. When this boot is expected to come up
     # provisioned (psk present, no boot-#3 marker), hold the check timer until
-    # wlan0 really is on HomeNet; bounded so a genuine regression fails the
+    # wld0 really is on HomeNet; bounded so a genuine regression fails the
     # association assertion instead of hanging the boot. Skipped on boot #1 (no
     # profile) and boot #3 (marker), where being unassociated is the point.
     systemd.services.test-wait-associated = {
@@ -167,7 +176,7 @@ nixpkgs.lib.nixos.runTest {
       serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
       script = ''
         for _ in $(seq 1 120); do
-          if iw dev wlan0 link | grep -q 'SSID: HomeNet'; then exit 0; fi
+          if iw dev wld0 link | grep -q 'SSID: HomeNet'; then exit 0; fi
           sleep 1
         done
         exit 0
@@ -211,6 +220,8 @@ nixpkgs.lib.nixos.runTest {
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("NetworkManager.service")
     machine.wait_for_unit("test-lan.service")
+    # The rename really happened, or the rest would only prove the wlan0 case again.
+    machine.succeed("test -e /sys/class/net/wld0 && ! test -e /sys/class/net/wlan0")
 
     with subtest("sanity: the LAN veth carries traffic (phone reachable from machine)"):
         machine.succeed(
@@ -232,9 +243,13 @@ nixpkgs.lib.nixos.runTest {
         )
         machine.wait_for_unit("connectivity-fallback-dnsmasq.service")
         machine.wait_for_unit("connectivity-fallback-portal.service")
+        # NetworkManager chose the radio (the profile names none) and the script learned it.
+        machine.succeed(
+            "journalctl -u connectivity-fallback-setup.service -o cat | grep -q 'setup AP up on wld0'"
+        )
         rules = machine.succeed("nft list chain inet nixos-fw input-allow")
-        assert 'iifname "wlan0" udp dport { 53, 67 } accept' in rules, rules
-        assert 'iifname "wlan0" tcp dport { 53, 80 } accept' in rules, rules
+        assert 'iifname "wld0" udp dport { 53, 67 } accept' in rules, rules
+        assert 'iifname "wld0" tcp dport { 53, 80 } accept' in rules, rules
         # NetworkManager really beacons: the phone's radio sees the setup SSID.
         machine.wait_until_succeeds(
             "ip netns exec phone iw dev wlan1 scan | grep -q 'SSID: ${ssid}'"
@@ -243,7 +258,7 @@ nixpkgs.lib.nixos.runTest {
     with subtest("the AP runs on the channel and width the brcmfmac firmware accepts"):
         # Read from the radio, not the profile: what the kernel reports is what the
         # firmware would be asked for. 40MHz is what it rejected under iwd.
-        info = machine.succeed("iw dev wlan0 info")
+        info = machine.succeed("iw dev wld0 info")
         assert "type AP" in info, info
         assert "ssid ${ssid}" in info, info
         assert re.search(r"channel 6 \(2437 MHz\), width: 20 MHz", info), info
@@ -322,20 +337,20 @@ nixpkgs.lib.nixos.runTest {
 
     with subtest("boot #2: NetworkManager auto-joins HomeNet with the provisioned profile"):
         machine.wait_until_succeeds(
-            "iw dev wlan0 link | grep -q 'SSID: HomeNet'", timeout=120
+            "iw dev wld0 link | grep -q 'SSID: HomeNet'", timeout=120
         )
         # Association is not a lease: this waits out DHCP. Generous for TCG, where
-        # the old dhcpcd stack sat on wlan0's carrier for 65s after association
+        # the old dhcpcd stack sat on the radio's carrier for 65s after association
         # (CI, while udev's event backlog from late-probing devices drained).
         machine.wait_until_succeeds(
-            "ip -4 -o addr show wlan0 | grep -q 192.168.77.", timeout=180
+            "ip -4 -o addr show wld0 | grep -q 192.168.77.", timeout=180
         )
 
     with subtest("boot #2, station mode: AP ports are firewalled even with listeners bound"):
         # Runs on boot #2 because station mode no longer exists on boot #1 (the
         # natural timer takes it to setup mode), and the port-80 listener would
         # collide with the portal there. The check firing mid-subtest is harmless
-        # -- wlan0 is associated, so it starts nothing.
+        # -- wld0 is associated, so it starts nothing.
         machine.succeed(
             "systemd-run --unit=fakeportal ${pkgs.python3}/bin/python3 "
             "-m http.server 80"
@@ -364,10 +379,10 @@ nixpkgs.lib.nixos.runTest {
 
     with subtest("boot #2: natural timer fires associated -> no setup mode"):
         # Names the interface and the BSSID line the check read, so this proves the
-        # verdict came from wlan0's real association rather than from some other path.
+        # verdict came from wld0's real association rather than from some other path.
         machine.wait_until_succeeds(
             "journalctl -u connectivity-fallback-check.service "
-            "| grep -q 'wlan0 associated (Connected to .*), nothing to do'",
+            "| grep -q 'wld0 associated (Connected to .*), nothing to do'",
             timeout=180,
         )
         machine.succeed(
@@ -433,11 +448,11 @@ nixpkgs.lib.nixos.runTest {
         # Killing hostapd takes the association itself away, which is exactly the
         # signal the check now reads -- no stand-in service in between.
         machine.succeed("systemctl stop home-ap home-dhcp")
-        machine.wait_until_succeeds("! iw dev wlan0 link | grep -q 'SSID: HomeNet'")
+        machine.wait_until_succeeds("! iw dev wld0 link | grep -q 'SSID: HomeNet'")
         machine.succeed("systemctl start connectivity-fallback-check.service")
         machine.wait_for_unit("connectivity-fallback-setup.service")
         rules = machine.succeed("nft list chain inet nixos-fw input-allow")
-        assert 'iifname "wlan0" udp dport { 53, 67 } accept' in rules, rules
+        assert 'iifname "wld0" udp dport { 53, 67 } accept' in rules, rules
         # The setupTimeout (5min) systemd-run unit reboots the machine on its own.
         machine.wait_for_shutdown()
 

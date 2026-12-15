@@ -222,6 +222,20 @@ pub fn scan_blocked_reason(iw_dev_output: &str, interface: &str) -> Option<&'sta
     Some("interface-down")
 }
 
+/// The wifi network interfaces in `iw dev` output, in its order: every `Interface NAME` line.
+///
+/// Read rather than configured because the name is udev's to give: on the Pi the onboard radio is
+/// `wlan0` or `wld0` depending on the naming policy in force, and a USB radio adds another. The P2P
+/// device wpa_supplicant creates (`p2p-dev-wlan0`) is not a network interface and is listed as
+/// "Unnamed/non-netdev interface", so it is not one of these.
+pub fn interfaces(iw_dev_output: &str) -> Vec<String> {
+    iw_dev_output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("Interface "))
+        .map(|name| name.trim().to_owned())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,5 +385,16 @@ BSS 08:3f:bc:ea:39:41(on wlan0) -- associated
 
         // A named interface that is not in the output at all cannot be scanned.
         assert_eq!(scan_blocked_reason(managed, "wlan1"), Some("interface-down"));
+    }
+
+    #[test]
+    fn every_network_interface_is_listed_and_the_p2p_device_is_not() {
+        // The Pi under NetworkManager (wpa_supplicant's P2P device first, as iw prints it), plus a
+        // second radio on its own phy.
+        let dev = "phy#1\n\tInterface wlan1\n\t\tifindex 5\n\t\ttype AP\n\
+                   phy#0\n\tUnnamed/non-netdev interface\n\t\twdev 0x2\n\t\ttype P2P-device\n\
+                   \tInterface wld0\n\t\tifindex 3\n\t\twdev 0x1\n\t\ttype managed\n";
+        assert_eq!(interfaces(dev), ["wlan1", "wld0"]);
+        assert!(interfaces("").is_empty());
     }
 }
