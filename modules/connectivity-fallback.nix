@@ -12,9 +12,10 @@ let
   firewallManaged = config.networking.firewall.enable && config.networking.nftables.enable;
 
   apProfileName = cfg.ap.ssid;
-  # In NetworkManager's runtime profile directory: an in-memory profile, gone at the reboot
+  # NetworkManager's runtime profile directory: an in-memory profile, gone at the reboot
   # that ends every setup session, so the AP can never come up on its own.
-  apProfilePath = "/run/NetworkManager/system-connections/${apProfileName}.nmconnection";
+  apProfileDir = "/run/NetworkManager/system-connections";
+  apProfilePath = "${apProfileDir}/${apProfileName}.nmconnection";
 
   gatewayCidr = "${cfg.subnet.gateway}/${toString cfg.subnet.prefix}";
 
@@ -185,7 +186,7 @@ let
       # /var/run/NetworkManager, and `load` compares path strings, so it rejects the /run
       # spelling of that same directory ("no settings plugin could load"). A reload rescans
       # the directory itself.
-      install -d -m 0700 /run/NetworkManager/system-connections
+      install -d -m 0700 ${apProfileDir}
       install -m 0600 ${apProfile} ${apProfilePath}
       nmcli connection reload
       nmcli --wait 60 connection up id ${lib.escapeShellArg apProfileName}
@@ -255,6 +256,10 @@ let
   };
 in
 {
+  # The radio stack this module drives: NetworkManager, and the regulatory domain the setup
+  # script re-applies before beaconing (common.wifi.regulatoryCountry).
+  imports = [ ./wifi.nix ];
+
   options.common.connectivityFallback = {
     enable = lib.mkEnableOption "WiFi connectivity fallback captive-portal provisioning";
 

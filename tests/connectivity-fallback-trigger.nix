@@ -79,8 +79,8 @@ nixpkgs.lib.nixos.runTest {
 
     networking.hostName = "nixos-rpi5";
 
+    # Not enabled here: hosts/rpi5 turns it on, and the test relies on that.
     common.connectivityFallback = {
-      enable = true;
       # Only the check's own view of the radio is faked. NetworkManager (from the host
       # config) is real and running; the setup script's `nmcli connection up` fails on a
       # node with no radio, which the first subtest uses to check that a failed session

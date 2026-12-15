@@ -206,9 +206,9 @@ the tunnel answers.
 `modules/plasma-firefox.nix` contains Plasma 6 Wayland, SDDM, hardware graphics,
 Firefox, and Konsole.
 
-`modules/laptop-base.nix` contains NetworkManager, Bluetooth, redistributable
-firmware, CPU microcode updates (Intel and AMD), firmware updates (fwupd), power
-profiles, printing, UPower, zram swap, and the weekly fstrim timer (also set by
+`modules/laptop-base.nix` contains Bluetooth, redistributable firmware, CPU
+microcode updates (Intel and AMD), firmware updates (fwupd), power profiles,
+printing, UPower, zram swap, and the weekly fstrim timer (also set by
 `hosts/rpi5`; covered by the `system` check). The microcode and firmware settings
 are CPU- and vendor-agnostic, so the base works unchanged on any Intel or AMD
 laptop.
@@ -222,6 +222,14 @@ ratio counterpart, so the byte values are the ones in force. `hosts/rpi5` sets a
 quarter of each (16 MiB / 64 MiB): 4 GiB of RAM behind an SD card, where a large
 dirty pool is many seconds of queued writes. Both are covered by the `system`
 check.
+
+`modules/wifi.nix` contains NetworkManager and the wifi settings every host shares
+(`common-desktop` imports it, and so does `hosts/rpi5`): power save off, a MAC per
+SSID (`stable-ssid`) and random scan addresses, DHCP identifiers derived from that
+per-SSID MAC with no hostname sent, and the global regulatory domain
+(`common.wifi.regulatoryCountry`, default `HU`) set through a `cfg80211` modprobe.d
+option. The `wifi`, `rpi5-x86-wifi` and `anya-feher-laptop-wifi` checks verify it
+on each host's real config against simulated (`mac80211_hwsim`) access points.
 
 `modules/audio.nix` contains PipeWire and realtime audio support.
 
@@ -241,9 +249,9 @@ for `common-desktop` hosts and has no opt-out, so plaintext DNS egress can never
 be silently re-enabled. To keep captive portals usable behind that lock, the
 connectivity-check names in `lib/captive-portals.txt` are answered locally from a
 static map (so they resolve even when the DoH upstreams are unreachable), and
-NetworkManager connectivity checking is enabled against `captive.apple.com` so
-KDE Plasma detects the portal and offers the login page. The `nm-captive-portal`
-test drives NetworkManager end-to-end against a fake `captive.apple.com`,
+NetworkManager connectivity checking is enabled against `detectportal.firefox.com`
+so KDE Plasma detects the portal and offers the login page. The `nm-captive-portal`
+test drives NetworkManager end-to-end against a fake `detectportal.firefox.com`,
 asserting it reports `full` on an open network and `portal` once the endpoint
 redirects.
 

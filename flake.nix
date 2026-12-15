@@ -923,7 +923,6 @@
         nixpkgs = nixrpi;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
-        rtcOption = "-rtc clock=vm,base=$(${pkgsRpi.coreutils}/bin/date -u -d tomorrow +%Y-%m-%dT10:00:00)";
         machineModule = { ... }: {
           imports = [ rpiNodeBase connectivityFallbackTimingQuiet ];
         };
@@ -1378,7 +1377,6 @@
           machineModule = { ... }: {
             imports = [ rpi5X86NodeBase connectivityFallbackTimingQuiet ];
           };
-          rtcOption = "-rtc clock=vm,base=$(${pkgs.coreutils}/bin/date -u -d tomorrow +%Y-%m-%dT10:00:00)";
         };
         rpi5-x86-connectivity-watchdog = rpi5X86Test ./tests/connectivity-watchdog.nix {
           machineModule = rpi5X86LongRunModule;
