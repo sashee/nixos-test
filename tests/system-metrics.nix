@@ -318,6 +318,13 @@ nixpkgs.lib.nixos.runTest {
     # Every row in the store. A batch is now ~45 records and the assertions below collect
     # several times, so a limit sized for the old five-record batch would silently cap the
     # query and make the delta below come out empty.
+    #
+    # Only for reads where breadth IS the assertion, and only early, while the store holds a
+    # batch or two. Output crosses the test backdoor as one base64 blob, and a read of a few
+    # hundred KB can arrive altered on a loaded runner -- a JSONDecodeError that looks like a
+    # receiver bug (CI, 2026-12-15: column 75267 of a late whole-store read). Anything that
+    # wants one kind of record filters by `type=` (and `attr.` where the record is certain to
+    # be in every batch) on the server instead.
     ALL = "limit=5000"
 
     # The resource attribute every record this producer emits carries, spelled as the read API
@@ -776,9 +783,7 @@ nixpkgs.lib.nixos.runTest {
         # without the fsid check the same disk would be counted twice in every batch.
         machine.succeed("mkdir -p /run/bind-of-root && mount --bind / /run/bind-of-root")
         try:
-            filesystems = [
-                m for m in collect_batch() if m["type"] == "system.filesystem"
-            ]
+            filesystems = collect_batch("type=system.filesystem&limit=200")
             mountpoints = [
                 m["attributes"]["record.attributes.mountpoint"] for m in filesystems
             ]
@@ -885,7 +890,9 @@ nixpkgs.lib.nixos.runTest {
             flapping = by_attr(batch, "system.unit", "unit", "test-flapping.service")
             if flapping:
                 break
-            batch = collect_batch()
+            # By type only: test-flapping can honestly be missing from a batch, so filtering on
+            # it would leave collect_batch waiting for a row that never comes.
+            batch = collect_batch("type=system.unit&limit=200")
         assert len(flapping) == 1, f"a restart-looping unit went unreported in 5 batches: {flapping}"
         assert flapping[0]["body"]["n_restarts"] >= 2, flapping
         assert flapping[0]["body"]["active_state"] != "failed", flapping
@@ -924,7 +931,12 @@ nixpkgs.lib.nixos.runTest {
             "echo $(($(date +%s) - 600)) > /var/lib/common-monitoring/mp-collector.service.last-success",
             "chmod 0644 /var/lib/common-monitoring/mp-collector.service.last-success",
         )
-        collector = by_attr(collect_batch(), "system.unit", "unit", "mp-collector.service")
+        collector = by_attr(
+            collect_batch(
+                "type=system.unit&attr.record.attributes.unit=mp-collector.service&limit=100"
+            ),
+            "system.unit", "unit", "mp-collector.service",
+        )
         assert 550 < collector[0]["body"]["last_success_seconds_ago"] < 900, collector
 
     with subtest("a timer with no next elapse is null, not a failure"):
@@ -1248,7 +1260,9 @@ nixpkgs.lib.nixos.runTest {
             "echo $(($(date +%s) - 120)) > /var/lib/iroh-ssh-failsafe/last-engaged",
             "chmod 0644 /var/lib/iroh-ssh-failsafe/last-engaged",
         )
-        failsafe = bodies(collect_batch(), "system.iroh_failsafe")[0]
+        failsafe = bodies(
+            collect_batch("type=system.iroh_failsafe&limit=100"), "system.iroh_failsafe"
+        )[0]
         assert failsafe["port_22_open"] is True, failsafe
         assert 60 < failsafe["last_engaged_seconds_ago"] < 400, failsafe
 
@@ -1261,7 +1275,9 @@ nixpkgs.lib.nixos.runTest {
         assert generation["count"] == 0, generation
 
         machine.succeed("nix-env -p /nix/var/nix/profiles/system --set /run/current-system")
-        generation = bodies(collect_batch(), "system.generation")[0]
+        generation = bodies(
+            collect_batch("type=system.generation&limit=100"), "system.generation"
+        )[0]
         assert generation["current"] == 1, generation
         # A different fact from the generation number: how many are being retained, which is
         # what grows without bound when garbage collection stops.
