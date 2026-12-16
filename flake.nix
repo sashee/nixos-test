@@ -183,6 +183,26 @@
       testNodeBootGcDeferred = { lib, ... }: {
         common.nixSettings.gcOnBootDelay = lib.mkOverride 90 "1d";
       };
+      # The harness's statically addressed NICs (eth1.., one per vlan), kept away from
+      # NetworkManager, which modules/wifi.nix runs on every host. Left managed, NM puts an
+      # auto-created DHCP profile ("Wired connection N") on any ethernet device it sees before
+      # network-addresses-ethN has addressed it. The vlans have no DHCP server, so that
+      # activation fails after ~45s, and every failure flushes the device -- the harness's
+      # static address included -- and starts again. Who gets there first is boot timing: on
+      # the KVM-less aarch64 runner (2026-12-16) time-correction's six-node boot lost the race
+      # on both attempts and spent the run with no IPv4 on eth1, while nts-sync on the same
+      # runner, where NM started 13s after the address went on, won it.
+      #
+      # Only interfaces the harness addresses, so a test that hands a NIC to NM on purpose
+      # (`networking.interfaces = { eth1 = { }; }` plus a profile, as nm-captive-portal does)
+      # still gets it managed.
+      testNodeStaticNicsUnmanaged = { config, lib, ... }: {
+        networking.networkmanager.unmanaged = lib.mapAttrsToList (name: _: "interface-name:${name}") (
+          lib.filterAttrs (
+            _: i: i.ipv4.addresses != [ ] || i.ipv6.addresses != [ ]
+          ) config.networking.interfaces
+        );
+      };
       # The collector's API key, which hosts/rpi5 loads with LoadCredentialEncrypted= from
       # /etc/credentials/mp-collector/mp-api-key. That blob is provisioned out-of-band on the Pi
       # and a guest has none, and a named-but-missing LoadCredential* is FATAL: the unit dies at
@@ -581,6 +601,7 @@
           testNodeCollectorApiKey
           testNodeMpTunnelOff
           testNodeMediaStoreS3
+          testNodeStaticNicsUnmanaged
         ];
         _module.args = rpiSystemArgs;
       };
@@ -1151,6 +1172,7 @@
           testNodeCollectorApiKey
           testNodeMpTunnelOff
           testNodeMediaStoreS3
+          testNodeStaticNicsUnmanaged
         ];
         # rpiSystemArgs verbatim: nixpkgs-stable is already the top-level `nixpkgs`, and
         # hosts/rpi5 derives its `system` from pkgs.stdenv.hostPlatform, so the nix-utils
