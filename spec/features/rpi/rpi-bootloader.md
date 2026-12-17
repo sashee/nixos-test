@@ -4,7 +4,7 @@
 
 * the first 32MB is left free
 * a 32MB FAT partition
-* then an ext4 partition for the rest of the card
+* then the [main partition](../partitions/main.md) for the rest of the card
 
 ### Pre-first partition
 
@@ -45,7 +45,7 @@
         * file `firmware-2712/default/pieeprom-2026-12-02.bin`
     * timestamp is `1796169600`
         * needs to be bumped otherwise it won't be applied by the firmware
-* config (everyting goes into the `[all]` section, in the order that appears here):
+* config (everything goes into the `[all]` section, in the order that appears here):
     * bootloader log on UART
         * BOOT_UART=1
     * only SD
@@ -126,7 +126,7 @@
         * CONFIG_WATCHDOG_AUTOSTART=y
         * CONFIG_WATCHDOG_TIMEOUT_MSECS=15000
 
-### ext4
+### main partition
 
 * 2 symlinks, both point to the current generation by default:
     * /boot/normal
@@ -185,7 +185,7 @@
 
 * runs 15 minutes after boot and every hour after that
 * if:
-    * /boot/normal = /boot/fallback and fw_printenv: upgrade_available == 1 && bootcount > 0
+    * /boot/normal == /boot/fallback and fw_printenv: upgrade_available == 1 && bootcount > 0
 * then disarm u-boot
     * upgrade_available=0
 
@@ -226,7 +226,7 @@
 
 ### Monitoring
 
-* depends on the [local collector](./monitoring/local-collector.md) and sends the measurements to it
+* depends on the [local collector](../monitoring/local-collector.md) and sends the measurements to it
 * collects every 60 minutes
 
 * resource attributes:

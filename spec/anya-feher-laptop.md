@@ -16,6 +16,10 @@
 * bluetooth disabled
 * keyboard layout: Hungarian default, easy switch to Colemak
 
+## Partitions
+
+* [](./features/partitions/main.md)
+
 ## Wifi
 
 * [](./features/wifi.md)
