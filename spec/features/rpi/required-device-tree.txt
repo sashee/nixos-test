@@ -22,3 +22,6 @@
 /soc@107c000000/mailbox@7c013880 brcm,bcm2835-mbox
 # CPU thermal
 /soc@107c000000/avs-monitor@7d542000/thermal brcm,bcm2711-thermal
+# fan and CPU temperature
+/cooling_fan pwm-fan
+/axi/pcie@1000120000/rp1/pwm@9c000 raspberrypi,rp1-pwm
