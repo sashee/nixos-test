@@ -8,6 +8,10 @@
 * the service auto-restarts
 * only keys are allowed, no passwords
 
+* the key that is allowed to log in:
+    * `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMLL9PCVcxgn98HQPQWNR618rPF0uxnGDQaUNeDCxumI sashee@sashee-laptop`
+    * user: the host's admin user
+
 ### Failsafe
 
 * there is a failsafe monitoring that connects to the iroh endpoint periodically and verifies that it is working

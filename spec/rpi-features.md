@@ -1,5 +1,13 @@
 # Features for the RPI 5
 
+## Information
+
+* hostname: `nixos-rpi5`
+
+## Installation
+
+* [](./features/installation.md)
+
 ## System
 
 * [](./features/system/system.md)
@@ -78,7 +86,7 @@
 ## Auto upgrade
 
 * [](./features/auto-upgrade.md)
-* reboot if a new generation was created
+* reboot if a new generation was installed
 
 ## Auto GC
 
