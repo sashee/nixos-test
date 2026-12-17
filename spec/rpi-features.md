@@ -48,6 +48,10 @@
 * bluetooth MAC address
 * wifi MAC address
 
+## Partitions
+
+* [](./features/partitions/main.md)
+
 ## Wifi
 
 * [](./features/wifi.md)
