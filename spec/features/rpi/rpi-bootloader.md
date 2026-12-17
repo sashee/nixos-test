@@ -19,7 +19,7 @@
 ### FAT partition
 
 * config.txt (`sha256-RnP0ySKil8KL1a9jIws9bwjdAfqfnPTGRy7OJdXi720=`)
-* u-boot.bin (`sha256-KbNRMmxSM1CWOr5KHNKs9Q+YV7Oq+F0PM32e6uQc0mo=`)
+* u-boot.bin (`sha256-9NWX8lvAMF2l7eTZACz5GPZoYpINgx+EjFzN806j5Q0=`)
 * dtb
     * bcm2712-rpi-5-b.dtb (`sha256-NTZ0v6OZ1pYp0iPWUacm9S8iaOELutegvZfxZZQti2k=`)
     * bcm2712-d-rpi-5-b.dtb (`sha256-FqPjIWEC/P1F1SvF1GgLdP/HkUBNAvgxOk5uTVTPO7Y=`)
@@ -97,6 +97,8 @@
         * CONFIG_CMD_SYSBOOT=y
         * CONFIG_BOOTCOMMAND="sysboot mmc 0:2 any ${pxefile_addr_r} /boot/normal/extlinux.conf; reset"
         * CONFIG_BOOTCOUNT_ALTBOOTCMD="sysboot mmc 0:2 any ${pxefile_addr_r} /boot/fallback/extlinux.conf; reset"
+    * btrfs support
+        * CONFIG_FS_BTRFS=y
     * set that the stored config can only override bootcount and upgrade_available
         * CONFIG_ENV_WRITEABLE_LIST=y
         * CONFIG_ENV_FLAGS_LIST_STATIC="bootcount:dw,upgrade_available:dw"
@@ -131,6 +133,7 @@
 * 2 symlinks, both point to the current generation by default:
     * /boot/normal
     * /boot/fallback
+* whenever they change the `sync -f /boot` has to be run
 * both are nix GC roots
 * system generations: gc keeps 1
     * since there is no boot menu and the normal/fallback generations are GC roots, this does not make much difference

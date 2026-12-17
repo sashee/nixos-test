@@ -5,9 +5,11 @@
 * mounted with:
     * noatime
     * compressed: zstd
+    * discard=async
+    * rescue=usebackuproot
 * subvolumes:
-    * @ => /
-    * @nix => /nix
-    * @swap => /swap
-    * @home => /home
+    * @ => / (default subvolume)
+        * @/nix => /nix
+        * @/swap => /swap
+        * @/home => /home
 
