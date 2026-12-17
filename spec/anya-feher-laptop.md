@@ -1,5 +1,13 @@
 # Features for the host anya-feher-laptop
 
+## Information
+
+* hostname: `anya-feher-laptop`
+
+## Installation
+
+* [](./features/installation.md)
+
 ## System
 
 * [](./features/system/system.md)

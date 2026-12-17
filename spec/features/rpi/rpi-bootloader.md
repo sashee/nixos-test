@@ -2,8 +2,13 @@
 
 ### Partitions
 
-* the first 32MB is left free
-* a 32MB FAT partition
+* GPT partition table
+    * with protective MBR
+    * disk GUID: sha256 of `<hostname>-partition`, first 32 hex digits, 13th and 17th digits replaced with `8`
+* the first 32MiB is left free
+* a 64MiB FAT32 partition
+    * partition type: `C12A7328-F81F-11D2-BA4B-00A0C93EC93B` (EFI)
+    * partition GUID: sha256 of `<hostname>-partition-fat`, first 32 hex digits, 13th and 17th digits replaced with `8`
 * then the [main partition](../partitions/main.md)
 
 ### Pre-first partition
@@ -13,7 +18,7 @@
     * two identical copies, written to 8MiB and 24MiB
     * the `bootcount` and the `upgrade_available` are set, both to 0
         *  `mkenvimage -r -s 0x4000 -o env.bin seed.txt`, seed.txt: bootcount=0, upgrade_available=0
-* the hash from byte 512 to 32MiB: `sha256-0B++xhcWwtIIUQBIjxW8p1N3Sj5Aeqphu2viRDLaf/o=`
+* the hash from 1MiB to 32MiB: `sha256-mCTbuxST91WNDn4SX5mWES8XgzJpngE1SyNkvl/vaYw=`
     * this is only the initial value, it will change during runtime
 
 ### FAT partition
@@ -30,6 +35,7 @@
 * all the files are fixed and are not auto-updated
 * these files are never written from the system, only manually
     * also not mounted
+        * `systemd.generators.systemd-gpt-auto-generator = "/dev/null"`
 * flat structure, no directories
 * there are no other files in the partition
 
@@ -135,6 +141,8 @@
     * /boot/fallback
 * whenever they change the `sync -f /boot` has to be run
 * both are nix GC roots
+* they both point to the nix store and not to a profile link
+* when they are changed, they have to be changed atomically (temporary symlink + mv -T)
 * system generations: gc keeps 1
     * since there is no boot menu and the normal/fallback generations are GC roots, this does not make much difference
 
@@ -154,20 +162,41 @@
     * `fw_printenv -n upgrade_available`
     * `fw_printenv -n bootcount`
     * if any of these fail then the fw_setenv must not be called
+    * in that case or when `fw_setenv` failed the operations that depend on that must be skipped as well
 
 ### Update process
+
+* the units in this section `flock` the `/run/boot-state.lock`
+    * install step
+    * bless
+    * disarm
+    * detect failure
 
 * checks fw_printenv
     * upgrade_available == 1 && !(bootcount == 0 || /boot/normal == /boot/fallback)
         * if true => skip the update
 * build the new generation
+* run the install step with the new generation
+
+#### Install step
+
+* arms u-boot and points /boot/normal to a generation
+* one script, used by:
+    * the upgrade (the running generation's copy)
+    * `system.build.installBootLoader` (called by `nixos-rebuild switch/boot` with the new toplevel)
+* `flock` the `/run/boot-state.lock`
 * arm u-boot (atomically the two settings)
     * upgrade_available=1
     * bootcount=0
-* point /boot/normal to the new generation
+* point /boot/normal to the toplevel
+* any failure => exits non-zero
+* no "trial pending" check
+    * a manual deploy always becomes the next trial
+    * /boot/fallback is not touched, so the fallback stays the last blessed generation
 
 #### Detect failure
 
+* runs once after boot
 * only when running the fallback
     * booted == /boot/fallback && /boot/fallback != /boot/normal && fw_printenv: upgrade_available == 1 && bootcount > 0
 * make /boot/normal = /boot/fallback
@@ -176,15 +205,18 @@
 
 * only when running a trial
     * booted == /boot/normal && /boot/normal != /boot/fallback
-* arm a 1 hour timer that reboots
-* repeatedly check if the system is healthy
+* repeatedly (invoked by a timer) check if the system is healthy
     * iroh-ssh tunnel is up and reachable
     * clock is synced
     * PID 1 holds `/dev/watchdog0`
         * so that watchdog feeding is working
 * if healthy
     * make /boot/fallback = booted
-    * disarm the reboot timer
+
+#### Trial deadline
+
+* runs once, 1 hour after boot
+* if still a trial (booted == /boot/normal && /boot/normal != /boot/fallback) => reboot
 
 #### Disarm U-boot eventually
 
@@ -203,9 +235,11 @@
 * each generation contains its extlinux.conf
 * all paths are absolute paths
 
+* LABEL: the generation's store path
 * LINUX
 * INITRD
 * FDTDIR
+    * a directory that contains a `broadcom` directory with at least 2 files with the same name as the dtb files on the FAT partition
 * APPEND: <the kernel command line arguments>
 
 #### Command line
