@@ -1,6 +1,9 @@
 ## Main partition
 
 * holds the system and at least 15GiB extra free space
+* partition
+    * partition type: `0FC63DAF-8483-4772-8E79-3D69D8477DE4` (Linux)
+    * partition GUID: sha256 of `<hostname>-partition-main`, first 32 hex digits, 13th and 17th digits replaced with `8`
 * BTRFS
     * crc32c checksum
     * single data
@@ -8,15 +11,20 @@
     * nodesize: 16K
     * sectorsize: 4K
     * compress with zstd
-    * label: <hostname>-root
+    * label: `<hostname>-root`
+    * uuid: sha256 of the `label`, first 32 hex digits, 13th and 17th digits replaced with `8`
 * mounted with:
     * noatime
     * compressed: zstd
     * discard=async
     * rescue=usebackuproot
+    * default subvolume
 * subvolumes:
     * @ => / (default subvolume)
         * @/nix => /nix
         * @/swap => /swap
         * @/home => /home
+* sysfs settings after every boot:
+    * /sys/fs/btrfs/${uuid}/allocation/data/dynamic_reclaim = 1
+    * /sys/fs/btrfs/${uuid}/allocation/data/periodic_reclaim = 1
 
