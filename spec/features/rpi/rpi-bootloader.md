@@ -132,7 +132,6 @@
     * /boot/normal
     * /boot/fallback
 * both are nix GC roots
-* both write the `extlinux.conf` file for u-boot
 * system generations: gc keeps 1
     * since there is no boot menu and the normal/fallback generations are GC roots, this does not make much difference
 
@@ -155,8 +154,9 @@
 
 ### Update process
 
-* checks fw_printenv: upgrade_available
-    * if it equals 1 then skip the upgrade
+* checks fw_printenv
+    * upgrade_available == 1 && !(bootcount == 0 || /boot/normal == /boot/fallback)
+        * if true => skip the update
 * build the new generation
 * arm u-boot (atomically the two settings)
     * upgrade_available=1
@@ -191,9 +191,38 @@
 
 ### Kernel
 
-* kernel includes the device tree
+* kernel, initrd, and the device tree all come from the generation, not from the FAT partition
+
+#### extlinux.conf
+
+* each generation contains its extlinux.conf
+* all paths are absolute paths
+
+* LINUX
+* INITRD
+* FDTDIR
+* APPEND: <the kernel command line arguments>
+
+#### Command line
+
+* init=<generation>/init
+
+### Watchdog
+
 * kernel and systemd feed the watchdog
     * open_timeout = 60
+* deadline for boot
+    * deadline.multi-user = 15 min
+
+### Error recovery
+
+* kernel panic => reboot after 10 seconds
+    * boot parameter so it's effective from the beginning
+* systemd crash => reboot
+    * boot parameter
+* if the initrd fails (reaches its emergency mode) => kernel panic
+* emergency mode is off after the initrd: a failed mount does not stop the boot
+    * SYSTEMD.ENABLEEMERGENCYMODE = f
 
 ### Monitoring
 
