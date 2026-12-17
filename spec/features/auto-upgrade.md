@@ -10,4 +10,4 @@
 * only one core and job is running concurrently
 * switch only on boot, not live
 * during the upgrade, monitor the available disk space
-    * if it goes below 1GB then terminate the upgrade
+    * if it goes below 3GB then terminate the upgrade
