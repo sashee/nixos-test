@@ -51,6 +51,8 @@
 ## Partitions
 
 * [](./features/partitions/main.md)
+* the initial size of the main partition can not be more than 28GiB
+* root is mounted from `/dev/disk/by-path/platform-1000fff000.mmc-part2`
 
 ## Wifi
 

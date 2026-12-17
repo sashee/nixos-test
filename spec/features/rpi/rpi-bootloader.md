@@ -4,7 +4,7 @@
 
 * the first 32MB is left free
 * a 32MB FAT partition
-* then the [main partition](../partitions/main.md) for the rest of the card
+* then the [main partition](../partitions/main.md)
 
 ### Pre-first partition
 
@@ -180,6 +180,8 @@
 * repeatedly check if the system is healthy
     * iroh-ssh tunnel is up and reachable
     * clock is synced
+    * PID 1 holds `/dev/watchdog0`
+        * so that watchdog feeding is working
 * if healthy
     * make /boot/fallback = booted
     * disarm the reboot timer
@@ -212,20 +214,24 @@
 
 ### Watchdog
 
-* kernel and systemd feed the watchdog
-    * open_timeout = 60
-* deadline for boot
-    * deadline.multi-user = 15 min
+* kernel feeds the watchdog
+    * this is automatic, no settings needed
+* userspace can't stop it
+    * bcm2835_wdt.nowayout=1
+* systemd needs to take it over
+    * watchdog.open_timeout=300
+* the main systemd feeds it after taking over
+    * RuntimeWatchdogSec=300
+    * systemd.settings.Manager
+    * not for the initrd
 
 ### Error recovery
 
-* kernel panic => reboot after 10 seconds
-    * boot parameter so it's effective from the beginning
-* systemd crash => reboot
-    * boot parameter
-* if the initrd fails (reaches its emergency mode) => kernel panic
 * emergency mode is off after the initrd: a failed mount does not stop the boot
-    * SYSTEMD.ENABLEEMERGENCYMODE = f
+    * systemd.enableEmergencyMode = false
+* deadline for multi-user
+    * systemd.targets.multi-user.unitConfig.JobTimeoutSec = "15min"
+    * JobTimeoutAction = "reboot-force"
 
 ### Monitoring
 
