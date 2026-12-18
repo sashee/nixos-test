@@ -63,6 +63,9 @@ in
     ../../modules/media-store-tunnel.nix
     ../../modules/thingspeak.nix
     ../../modules/required-kernel-modules.nix
+    # The U-Boot boot-state machine. Enabled by ./boot-hardware.nix (mkRpi5), whose card it
+    # needs; imported here so test nodes run the same logic against a test disk.
+    ../../modules/rpi-bootloader.nix
     # Same default-deny inbound firewall as the laptops (nftables backend,
     # allowPing=false + ICMP echo-drop pre-table). The iroh tunnel is unaffected;
     # the setup-portal ports are opened at runtime, on the AP interface, only while setup mode runs.

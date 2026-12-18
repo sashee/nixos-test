@@ -260,18 +260,44 @@ let
   # from the running system. operation = "boot" already made it the default generation, so the
   # reboot just activates it. Compares the full system toplevel, so ANY change triggers a reboot --
   # unlike system.autoUpgrade.allowReboot, which reboots only on kernel/initrd/kernel-modules changes.
+  # spec/rpi-features.md: "reboot if the new boot target is different from the booted system".
+  # A host with its own boot target (the rpi's /boot/normal) names it in `bootTarget`; the
+  # rest compare against the system profile, which `nixos-rebuild boot` advances.
   rebootIfChanged = pkgs.writeShellApplication {
     name = "nixos-upgrade-reboot-if-changed";
     runtimeInputs = [ pkgs.coreutils config.systemd.package ];
     text = ''
       booted="$(readlink -f /run/booted-system)"
-      built="$(readlink -f /nix/var/nix/profiles/system)"
-      if [ "$booted" != "$built" ]; then
-        echo "auto-upgrade: new generation differs from booted system; scheduling reboot"
+      target="$(readlink -f ${lib.escapeShellArg (if cfg.bootTarget != null then cfg.bootTarget else "/nix/var/nix/profiles/system")})"
+      if [ "$booted" != "$target" ]; then
+        echo "auto-upgrade: boot target $target differs from booted system $booted; scheduling reboot"
         shutdown -r +1
       fi
     '';
   };
+
+  # The update for hosts with their own install step (spec/features/rpi/rpi-bootloader.md,
+  # "Update process"): the prebuild has built everything; resolve the toplevel, and only if it
+  # is not already the boot target set the system profile and run the install step -- the
+  # running generation's copy, which is why it is this unit's, not the new toplevel's.
+  installUpdate =
+    if flakeRoot == null || cfg.installCommand == null then null
+    else pkgs.writeShellApplication {
+      name = "nixos-upgrade-install";
+      runtimeInputs = [ pkgs.coreutils config.nix.package ];
+      text = ''
+        drv="$(nix eval --raw ${lib.escapeShellArg toplevelAttr})"
+        new="$(nix build --no-link --print-out-paths --max-jobs 1 --cores 1 "$drv^out")"
+        current="$(readlink -f ${lib.escapeShellArg cfg.bootTarget} 2>/dev/null || true)"
+        if [ "$new" = "$current" ]; then
+          echo "auto-upgrade: $new is already the boot target; nothing to install"
+          exit 0
+        fi
+        echo "auto-upgrade: installing $new"
+        nix-env -p /nix/var/nix/profiles/system --set "$new"
+        ${cfg.installCommand} "$new"
+      '';
+    };
 in
 {
   options.common.autoUpgrade = {
@@ -290,6 +316,37 @@ in
       '';
     };
 
+    updateGate = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Command run before anything else in the upgrade, as the unit's ExecCondition. Exit 0
+        lets the upgrade go ahead; 1-254 skips the run cleanly -- the unit does not fail, and
+        neither the upgrade nor the reboot hook runs. (A skip still counts as a success for
+        OnSuccess=, so the monitoring marker is refreshed by a run that did nothing.)
+      '';
+    };
+
+    installCommand = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Replaces `nixos-rebuild boot` with: build the toplevel, and if it differs from
+        `bootTarget`, set the system profile to it and run this command with it as the only
+        argument. Requires `bootTarget`.
+      '';
+    };
+
+    bootTarget = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/boot/normal";
+      description = ''
+        Symlink naming the system the next boot starts. Used to skip installing an unchanged
+        generation and by `rebootOnChange`; null means the system profile.
+      '';
+    };
+
     rebootOnChange = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -303,9 +360,9 @@ in
 
     minFreeBytes = lib.mkOption {
       type = lib.types.ints.unsigned;
-      default = 1073741824; # 1 GiB
+      default = 3221225472; # 3 GiB
       description = ''
-        spec/features/auto-upgrade.md: "if it goes below 1GB then terminate the upgrade".
+        spec/features/auto-upgrade.md: "if it goes below 3GB then terminate the upgrade".
         Terminate the upgrade when available space on the filesystem holding /nix/store
         drops below this, killing the in-flight `nix build` rather than letting it run to
         ENOSPC.
@@ -316,16 +373,16 @@ in
         test would abort before building anything.
 
         *Available*, not free: this is `df`'s figure, which excludes the ext4 root reserve
-        (1.27 GB on the Pi -- larger than this threshold). The upgrade's nix runs as root and
+        (1.27 GB on the Pi's old ext4 root; btrfs has no such reserve). The upgrade's nix runs as root and
         can spend that reserve, so tripping here leaves it intact as headroom for the
         cleanup that follows, rather than stopping at a cliff edge. A full store filesystem
         has corrupted this host's nix database before.
 
         Measured against 50 days of the Pi's own `system.filesystem` records: the one kernel
         compile in that window (6.18.39 -> 6.18.42, 8.25 h) bottomed out at 5.33 GB
-        available, and the fastest fill ever recorded was 348 MB/min. 1 GiB clears both
-        comfortably; the only excursion below it was the 2026-09-21 dotnet source build that
-        this guard exists for.
+        available, and the fastest fill ever recorded was 348 MB/min. The earlier 1 GiB floor
+        cleared both; the spec raised it to 3GB, which leaves more of the card for btrfs metadata
+        (dup) and for the cleanup that follows a kill.
 
         Deliberately not nix's own `min-free`. That setting garbage-collects instead of
         aborting, and here it would collect the very outputs the one-derivation-per-process
@@ -361,6 +418,10 @@ in
       {
         assertion = cfg.flake != null;
         message = "common.autoUpgrade.flake must be set when common.autoUpgrade.enable is true.";
+      }
+      {
+        assertion = cfg.installCommand == null || cfg.bootTarget != null;
+        message = "common.autoUpgrade.installCommand needs common.autoUpgrade.bootTarget.";
       }
       {
         assertion = !(cfg.rebootOnChange && config.system.autoUpgrade.allowReboot);
@@ -411,8 +472,14 @@ in
       GIT_COMMITTER_EMAIL = "root@${config.networking.hostName}";
     };
 
+    # The gate as ExecCondition, not a preStart line: a skip is not a failure. It runs after
+    # the GC it pulls in (After=), so a skipped night still collects.
+    systemd.services.nixos-upgrade.serviceConfig.ExecCondition =
+      lib.mkIf (cfg.updateGate != null) cfg.updateGate;
     systemd.services.nixos-upgrade.preStart =
       lib.optionalString (prebuild != null) (lib.getExe prebuild);
+    systemd.services.nixos-upgrade.script = lib.mkIf (installUpdate != null)
+      (lib.mkForce (lib.getExe installUpdate));
 
     # GC before the upgrade (spec/features/auto-upgrade.md: "run the nix-gc first"), pulled
     # in as a dependency rather than invoked from the prebuild script. Two reasons:

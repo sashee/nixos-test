@@ -18,12 +18,18 @@ let
     EOF
     chmod +x $out/bin/nixos-rebuild
   '';
+  # The same, for a node with its own install step (the rpi boot loader): there the upgrade
+  # does not call nixos-rebuild but evaluates and builds the toplevel itself, sets the profile
+  # and hands it to the install step. That last call is what is mocked.
+  fakeInstall = pkgs.writeShellScript "fake-install" ''
+    printf 'install %s\n' "$*" >> /run/auto-upgrade-calls.log
+  '';
 in
 nixpkgs.lib.nixos.runTest {
   name = "auto-upgrade-mocked-service";
   hostPkgs = pkgs;
 
-  nodes.machine = { lib, ... }: {
+  nodes.machine = { config, lib, ... }: {
     imports = [ autoUpgradeModule nodeModule ];
 
     # mkDefault so a full system config (e.g. the rpi one) can set its own flake.
@@ -50,6 +56,8 @@ nixpkgs.lib.nixos.runTest {
     systemd.tmpfiles.rules = [ "f /run/auto-upgrade-calls.log 0644 root root -" ];
 
     system.build.nixos-rebuild = lib.mkForce fakeNixosRebuild;
+    common.autoUpgrade.installCommand =
+      lib.mkIf (config.common.rpiBootloader.enable or false) (lib.mkForce "${fakeInstall}");
 
     # The prebuild phase is deliberately NOT exercised here -- tests/auto-upgrade-prebuild.nix
     # runs the real one against a purpose-built flake. It also cannot be mocked the way it
@@ -68,7 +76,9 @@ nixpkgs.lib.nixos.runTest {
     systemd.services.nix-gc.script = lib.mkForce "${pkgs.coreutils}/bin/true";
   };
 
-  testScript = ''
+  testScript = { nodes, ... }: let
+    installPath = nodes.machine.common.autoUpgrade.installCommand != null;
+  in ''
     import shlex
 
     machine.start()
@@ -123,9 +133,10 @@ nixpkgs.lib.nixos.runTest {
         machine.succeed("systemctl show nixos-upgrade.service -p Result --value | grep -qx success")
         return calls() - before_calls
 
-    # One daily occurrence == one run == two mocked calls (prebuild + nixos-rebuild).
+    # One daily occurrence == one run == two mocked calls (prebuild + the rebuild: nixos-rebuild,
+    # or the install step).
     first = trigger_daily_upgrade("2027-01-02")
-    assert first == 2, f"one upgrade should log 2 calls (prebuild + nixos-rebuild), got {first}"
+    assert first == 2, f"one upgrade should log 2 calls (prebuild + rebuild), got {first}"
 
     # The timer must re-arm: the next daily occurrence adds exactly one more run.
     next_day = trigger_daily_upgrade("2027-01-03")
@@ -145,6 +156,21 @@ nixpkgs.lib.nixos.runTest {
         machine.succeed("systemctl show nixos-upgrade.service -p Wants --value | grep -F 'nix-gc.service'")
         machine.succeed("systemctl show nixos-upgrade.service -p After --value | grep -F 'nix-gc.service'")
 
+  '' + (if installPath then ''
+    with subtest("the update installs the flake's toplevel through the install step"):
+        # The deployed rpi path (spec/features/rpi/rpi-bootloader.md, "Update process"): the
+        # gate decides first, then the toplevel of the configured flake goes to the install
+        # step. Build caps: the prebuild's are pinned in tests/auto-upgrade-prebuild.nix, and
+        # by then the toplevel is built.
+        machine.succeed("systemctl show nixos-upgrade.service -p ExecCondition --value | grep -F rpi-boot-update-gate")
+        machine.succeed("""
+          second="$(tail -n 2 /run/auto-upgrade-calls.log | sed -n '2p')"
+          case "$second" in
+            "install /nix/store/"*"-stand-in-update-system") ;;
+            *) echo "unexpected: $second" >&2; exit 1 ;;
+          esac
+        """)
+  '' else ''
     machine.succeed("""
       second="$(tail -n 2 /run/auto-upgrade-calls.log | sed -n '2p')"
       case "$second" in
@@ -161,5 +187,5 @@ nixpkgs.lib.nixos.runTest {
       case "$second" in *"--cores 1"*) ;; *) exit 1 ;; esac
       case "$second" in *"--max-jobs 1"*) ;; *) exit 1 ;; esac
     """)
-  '';
+  '');
 }

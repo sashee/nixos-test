@@ -46,14 +46,12 @@ let
     '';
   };
 
-  failsafeScript = pkgs.writeShellApplication {
-    name = "iroh-ssh-failsafe";
-    runtimeInputs = [ irohPipe pkgs.nftables pkgs.coreutils pkgs.gnugrep pkgs.gnused ];
+  # The liveness probe, shared by the failsafe below and the rpi bootloader's Bless ("iroh-ssh
+  # tunnel is up and reachable"). Exit 0 = the canonical ticket answers with sshd's banner.
+  probeScript = pkgs.writeShellApplication {
+    name = "iroh-ssh-probe";
+    runtimeInputs = [ irohPipe pkgs.coreutils ];
     text = ''
-      probe_interval=${toString cfg.failsafe.probeIntervalSeconds}
-      recheck_interval=${toString cfg.failsafe.recheckIntervalSeconds}
-      down=0
-
       # Liveness is a functional probe, not unit-state inspection: dial the
       # canonical ticket and expect sshd's banner back. Four bytes of "SSH-"
       # prove discovery, the QUIC handshake, the local forward, and sshd
@@ -68,15 +66,29 @@ let
       # operators hold, and it exercises discovery — the path a ticket with a
       # baked-in relay url would skip, hiding exactly the failure that leaves
       # a distributed ticket unresolvable.
+      #
+      # No file means the listener has not started with a provisioned
+      # credential this boot, which correctly reads as not-ready.
+      ticket="$(cat '${ticketPath}' 2>/dev/null || true)"
+      [ -n "$ticket" ] || exit 1
+      # sshd speaks first, so nothing needs to be sent. head's early close
+      # SIGPIPEs the connect tool — guard the pipeline; timeout bounds it.
+      banner="$(timeout 15 iroh-pipe-connect "$ticket" </dev/null 2>/dev/null | head -c 4 || true)"
+      [ "$banner" = "SSH-" ]
+    '';
+  };
+
+  failsafeScript = pkgs.writeShellApplication {
+    name = "iroh-ssh-failsafe";
+    runtimeInputs = [ probeScript irohPipe pkgs.nftables pkgs.coreutils pkgs.gnugrep pkgs.gnused ];
+    text = ''
+      probe_interval=${toString cfg.failsafe.probeIntervalSeconds}
+      recheck_interval=${toString cfg.failsafe.recheckIntervalSeconds}
+      down=0
+
+      # Liveness: see iroh-ssh-probe (probeScript above).
       probe_ok() {
-        # No file means the listener has not started with a provisioned
-        # credential this boot, which correctly reads as not-ready.
-        ticket="$(cat '${ticketPath}' 2>/dev/null || true)"
-        [ -n "$ticket" ] || return 1
-        # sshd speaks first, so nothing needs to be sent. head's early close
-        # SIGPIPEs the connect tool — guard the pipeline; timeout bounds it.
-        banner="$(timeout 15 iroh-pipe-connect "$ticket" </dev/null 2>/dev/null | head -c 4 || true)"
-        [ "$banner" = "SSH-" ]
+        iroh-ssh-probe
       }
 
       port_is_open() {
@@ -149,6 +161,16 @@ let
 in
 {
   options.common.irohSsh = {
+    probe = lib.mkOption {
+      type = lib.types.package;
+      readOnly = true;
+      default = probeScript;
+      description = ''
+        `iroh-ssh-probe`: exits 0 when the published ticket answers with sshd's banner. The
+        failsafe's liveness test, exported for other health checks.
+      '';
+    };
+
     enable = lib.mkOption {
       type = lib.types.bool;
       default = true;

@@ -4,10 +4,20 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # Only for the Pi's vendor kernel (rpiVendorKernelPkgs below): its kernel overlays, applied
+    # to this flake's nixpkgs. Nothing else of it reaches a system, and its own nixpkgs is not
+    # used, so it follows ours and its release moves cannot reach the lock.
     # `main`, the branch upstream calls stable, not the default `develop`: develop takes
-    # breaking changes (the nixos-26.11 move) ahead of a release, and the nightly lock update
-    # would pull them in and block every other input's update until the Pi config is fixed.
-    nixos-raspberrypi.url = "github:nvmd/nixos-raspberrypi/main";
+    # breaking changes ahead of a release.
+    nixos-raspberrypi = {
+      url = "github:nvmd/nixos-raspberrypi/main";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    # The nixpkgs revision spec/features/rpi/rpi-bootloader.md pins for everything on the rpi's
+    # FAT partition and before it: U-Boot, the mainline DTBs, the EEPROM tools, mkenvimage.
+    # Pinned by revision in the URL, so lock updates never move it; those files are written to
+    # the card by hand and their hashes are in the spec.
+    nixpkgs-rpi-boot.url = "github:NixOS/nixpkgs/f13cc2263db2091fb4650f8029eb334455cbde33";
     # The flakes below are all consumed the same way. Their NixOS modules build with the host's
     # own `pkgs`, and their checks run here through `lib.checksFor` with each machine's own
     # package set (pkgsRpi on aarch64). So the `follows` only keep second copies of nixpkgs,
@@ -54,7 +64,7 @@
     };
   };
 
-  outputs = { nixpkgs, nixpkgs-unstable, dotfiles, nixos-raspberrypi, monitoring-platform, pw-mgr, media-store, iroh-pipe, ... }:
+  outputs = { nixpkgs, nixpkgs-unstable, dotfiles, nixos-raspberrypi, nixpkgs-rpi-boot, monitoring-platform, pw-mgr, media-store, iroh-pipe, ... }:
     let
       system = "x86_64-linux";
       stateVersion = nixpkgs.lib.trivial.release;
@@ -63,9 +73,9 @@
         inherit system;
         config.allowUnfree = true;
       };
-      # iroh-pipe built with the given package set: the host's own, so the Pi gets it from
-      # nixos-raspberrypi's nixpkgs like everything else it runs. The flake's own packages are
-      # built with the nixpkgs it follows, which is only the x86 hosts'.
+      # iroh-pipe built with the given package set: the host's own, so the Pi gets the aarch64
+      # build of this flake's nixpkgs like everything else it runs. The flake's own packages
+      # are built with the nixpkgs it follows, which is only the x86 hosts'.
       #
       # Tests off. They run as the iroh-pipe-* checks, built with these same package sets, and
       # the Pi builds this itself during its nightly upgrade, where a disk stall can outlast
@@ -451,17 +461,37 @@
         timeSyncSettings
         ./hosts/rpi5/configuration.nix
       ];
-      mkRpi5 = { modules ? [ ] }: nixos-raspberrypi.lib.nixosSystem {
-        trustCaches = false;
+      # The Pi's vendor kernel, the one thing taken from nixos-raspberrypi: its kernel overlays
+      # (the version table, the kernel package, and the firmware sets the version table names)
+      # applied to this flake's own nixpkgs, in a package set of their own. Only linux_rpi5
+      # leaves it, so the kernel is built with the same toolchain as the rest of the system,
+      # and nixos-raspberrypi's firmware, boot loader and vendor packages reach no system.
+      rpiVendorKernelPkgs = import nixpkgs {
+        system = "aarch64-linux";
+        overlays = with nixos-raspberrypi.overlays; [ vendor-kernel vendor-firmware kernel-and-firmware ];
+      };
+      # `pkgs.linuxPackages_rpi5`, which hosts/rpi5/boot-hardware.nix boots.
+      rpiVendorKernelModule = {
+        nixpkgs.overlays = [
+          (final: prev: {
+            linux_rpi5 = rpiVendorKernelPkgs.linux_rpi5;
+            linuxPackages_rpi5 = final.linuxPackagesFor final.linux_rpi5;
+          })
+        ];
+      };
+      mkRpi5 = { modules ? [ ] }: nixpkgs.lib.nixosSystem {
         specialArgs = {
           inherit dotfiles nixpkgs-unstable;
           nixpkgs-stable = nixpkgs;
         };
         modules = [
-          nixos-raspberrypi.nixosModules.sd-image
-          ({ ... }: { imports = with nixos-raspberrypi.nixosModules; [ raspberry-pi-5.base ]; })
+          { nixpkgs.hostPlatform = "aarch64-linux"; }
+          rpiVendorKernelModule
+          # The card's boot hardware: kernel, device tree, command line, btrfs root, and the
+          # switch that turns on the U-Boot boot-state machine.
+          ./hosts/rpi5/boot-hardware.nix
           # The firmware and device tree checks. They are here and not in rpi5HostModules
-          # because their subject only exists with the two modules above; see the file.
+          # because their subject only exists with the module above; see the file.
           ./hosts/rpi5/hardware-checks.nix
         ] ++ rpi5HostModules ++ modules;
       };
@@ -563,9 +593,35 @@
       # aarch64 Raspberry Pi 5 check: exercise the doh module on the exact kernel
       # and nixpkgs the Pi runs, in an aarch64 VM (KVM-accelerated on the Pi itself,
       # slow TCG on the KVM-less aarch64 CI runner).
-      nixrpi = nixos-raspberrypi.inputs.nixpkgs;
-      pkgsRpi = nixrpi.legacyPackages.aarch64-linux;
-      rpi5Base = mkRpi5 { };
+      pkgsRpi = nixpkgs.legacyPackages.aarch64-linux;
+      # The machine's own hardware.nix supplies the radio addresses and the build fails
+      # without them, so the evaluations CI runs get locally administered placeholders.
+      rpi5PlaceholderHardware = {
+        common.rpi5Hardware = {
+          wifiMac = "02:00:00:00:00:01";
+          bluetoothMac = "02:00:00:00:00:02";
+        };
+      };
+      rpi5Base = mkRpi5 { modules = [ rpi5PlaceholderHardware ]; };
+      rpiUbootRaspi4bFor = buildSystem: import ./tests/rpi-uboot-raspi4b {
+        pkgs = nixpkgs.legacyPackages.${buildSystem};
+        qemuPkgs = nixpkgs-unstable.legacyPackages.${buildSystem};
+        fat = rpiBootFatFor buildSystem;
+      };
+      # The FAT partition files and the env seed, on the spec's pinned nixpkgs, with their
+      # hash checks (packages/rpi-boot-fat).
+      # A small card image from the real builder (tests/rpi-test-card.nix), and its check
+      # against the spec.
+      rpiTestCardFor = buildSystem: import ./tests/rpi-test-card.nix {
+        pkgs = nixpkgs.legacyPackages.${buildSystem};
+        fat = rpiBootFatFor buildSystem;
+      };
+      rpiImageLayoutFor = buildSystem: (rpiTestCardFor buildSystem).layoutCheck;
+      rpiBootFatFor = buildSystem: import ./packages/rpi-boot-fat {
+        buildPkgs = nixpkgs-rpi-boot.legacyPackages.${buildSystem};
+        aarch64Pkgs = nixpkgs-rpi-boot.legacyPackages.aarch64-linux;
+        specFile = ./spec/features/rpi/rpi-bootloader.md;
+      };
       # Boot rpi tests on the EXACT rpi kernel. QEMU's virt machine needs the generic
       # ECAM PCIe host bridge (a DT-bound module) force-loaded; virtio + 9p then autoload.
       # rtc-pl031 (QEMU virt's RTC) must probe in the initrd so HCTOSYS sets the clock
@@ -611,6 +667,15 @@
         imports = [ rpiNodeBase ];
         virtualisation.qemu.options = [ (testRtcBase pkgsRpi.coreutils) ];
       };
+      # rpiSystemModule plus what the Pi's boot loader changes about the update process (the
+      # gate, the install step, /boot/normal as the boot target) and the card state it needs;
+      # see tests/rpi-deployed-boot-node.nix. For the checks whose subject is the update.
+      rpiDeployedBootModule = { ... }: {
+        imports = [
+          rpiSystemModule
+          (import ./tests/rpi-deployed-boot-node.nix { inherit ((rpiBootFatFor "aarch64-linux")) envImage; })
+        ];
+      };
       # The deployed rpi config as a connectivity-test node: only what cannot work in a VM
       # is disabled (auto-upgrade needs /etc/nixos; monitoring needs credentials and its
       # 30-min timer would fire mid-test). doh/dnscrypt, the firewall and iroh-ssh stay
@@ -621,22 +686,22 @@
         common.monitoring.enable = lib.mkForce false;
       };
       dohTestRpi = import ./tests/doh.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
         inherit dohStamps;
       };
       autoUpgradeTestRpi = import ./tests/auto-upgrade-mocked-service.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         autoUpgradeModule = ./modules/auto-upgrade.nix;
-        nodeModule = rpiSystemModule;
+        nodeModule = rpiDeployedBootModule;
         flakeRef = "/etc/nixos#rpi5";
       };
       nixSettingsTestRpi = import ./tests/nix-settings.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
@@ -645,10 +710,10 @@
         gcDates = "Mon *-*-* 00:00:00";
       };
       autoUpgradeRebootTestRpi = import ./tests/auto-upgrade-reboot.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
-        machineModule = rpiSystemModule;
+        machineModule = rpiDeployedBootModule;
       };
       # The four upgrade/GC-plumbing checks, all on the deployed config (rpiSystemModule) with
       # only what a test must control replaced: the flake the upgrade builds, the rebuild,
@@ -662,10 +727,10 @@
       # four of them plus an eval and two store queries, and auto-upgrade-disk-guard for the
       # same shape plus a disk to fill.
       autoUpgradePrebuildTestRpi = import ./tests/auto-upgrade-prebuild.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
-        machineModule = rpiSystemModule;
+        machineModule = rpiDeployedBootModule;
         flakeRef = "/etc/nixos#rpi5";
         globalTimeout = 3000;
       };
@@ -674,22 +739,22 @@
       # plus room for the greedy derivation to write its way down to the floor --
       # synchronously, on an emulated disk -- hence the largest ceiling here.
       autoUpgradeDiskGuardTestRpi = import ./tests/auto-upgrade-disk-guard.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
-        nodeModule = rpiSystemModule;
+        nodeModule = rpiDeployedBootModule;
         flakeRef = "/etc/nixos#rpi5";
         globalTimeout = 3600;
       };
       nixGcUpgradeExclusionTestRpi = import ./tests/nix-gc-upgrade-exclusion.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
-        machineModule = rpiSystemModule;
+        machineModule = rpiDeployedBootModule;
         globalTimeout = 2400;
       };
       nixGcBootTriggerTestRpi = import ./tests/nix-gc-boot-trigger.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
@@ -698,7 +763,7 @@
       # spec/rpi-features.md overrides the shared writeback thresholds with a
       # quarter of the laptop values (SD-card backing store).
       systemTestRpi = import ./tests/system.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
@@ -712,7 +777,7 @@
       # The measurement producer against the receiver the Pi actually deploys. Slow here (TCG),
       # which is why the same file also runs as a generic x86 check.
       systemMetricsTestRpi = import ./tests/system-metrics.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
@@ -723,7 +788,7 @@
       # check -- but this is the run on the kernel the Pi actually boots, and therefore the one
       # that says whether ftdi_sio and the by-id naming behave there.
       inverterMonitoringTestRpi = import ./tests/inverter-monitoring.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
@@ -735,40 +800,40 @@
       # a measurement interval), which is why the same file also runs as an x86 check; but this is
       # the run on the kernel the Pi actually boots.
       bmsMonitoringTestRpi = import ./tests/bms-monitoring.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
         globalTimeout = 3000;
       };
       nixBuildDirCleanupTestRpi = import ./tests/nix-build-dir-cleanup.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
       };
       nixGcRetentionTestRpi = import ./tests/nix-gc-retention.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
         keptAfterGc = 1;  # --delete-old keeps only the current generation
       };
       monitoringTestRpi = import ./tests/monitoring/rpi.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
       };
       monitoringNixGcTestRpi = import ./tests/monitoring/nix-gc.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
       };
       # Like monitoring-nix-gc: a unit test with no host input, run here because
       # the rpi suite evaluates against a different nixpkgs than the x86 one.
       monitoringIrohSshTestRpi = import ./tests/monitoring/iroh-ssh.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         inherit irohPipeModule;
@@ -782,14 +847,14 @@
         common.monitoring.enable = lib.mkForce false;
       };
       dohUpstreamTestRpi = import ./tests/doh-upstream.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         commonDesktopModule = rpiQuiescedSystemModule;
         inherit dohStamps;
       };
       resticTestRpi = import ./tests/restic.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         commonDesktopModule = rpiQuiescedSystemModule;
@@ -834,7 +899,7 @@
       # is arch-independent, but the incident was on the Pi and this is the deployed stack
       # that must not tear down its own network over a transient signal.
       connectivityFallbackTriggerTestRpi = import ./tests/connectivity-fallback-trigger.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiConnectivitySystemModule;
@@ -843,7 +908,7 @@
       # mac80211_hwsim -- verified 6.18.34 -- and carries the tpm-crb initrd
       # workaround). The rest of the deployed stack stays live.
       connectivityFallbackTestRpi = import ./tests/connectivity-fallback.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiConnectivitySystemModule;
@@ -854,7 +919,7 @@
       # again on purpose mid-test -- at the production bootGrace under TCG that can be long
       # enough to raise the setup AP on the very radio under test.
       wifiTestRpi = import ./tests/wifi.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = { ... }: {
@@ -866,7 +931,7 @@
       # deployed dnscrypt, the DoH egress rules that make a loopback-only probe the only
       # workable one, and the default-deny firewall are all live.
       connectivityWatchdogTestRpi = import ./tests/connectivity-watchdog.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         # hosts/rpi5 also enables connectivity-fallback, whose check would fire at the
@@ -887,7 +952,7 @@
       # RTC-less Pi is the host that actually needs it: the deployed dnscrypt, the DoH egress
       # rules and the default-deny firewall are all live around it.
       timeCorrectionTestRpi = import ./tests/time-correction.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         inherit dohStamps ntsServers;
@@ -905,7 +970,7 @@
       # The RTC-less Pi is the host the bootstrap deadlock actually happens to, so this is the
       # variant that matters.
       ntsSyncTestRpi = import ./tests/nts-sync.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         inherit dohStamps ntsServers;
@@ -941,7 +1006,7 @@
       };
       # Production timer constants under icount time-warp, on the real rpi config.
       connectivityFallbackTimingTestRpi = import ./tests/connectivity-fallback-timing.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = { ... }: {
@@ -949,13 +1014,13 @@
         };
       };
       firewallTestRpi = import ./tests/firewall.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
       };
       irohSshTestRpi = import ./tests/iroh-ssh.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
@@ -964,7 +1029,7 @@
       # The one suite that switches testNodeMpTunnelOff back on, because it is the
       # one that brings a relay and a discovery domain with it.
       mpTunnelTestRpi = import ./tests/monitoring-platform-tunnel.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
@@ -972,7 +1037,7 @@
       };
       # The password manager's iroh path end to end, with a relay and a discovery domain.
       pwMgrTunnelTestRpi = import ./tests/e2ee-store-tunnel.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
@@ -981,7 +1046,7 @@
       };
       # The media library's, the same test.
       mediaStoreTunnelTestRpi = import ./tests/e2ee-store-tunnel.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
@@ -990,7 +1055,7 @@
       };
       # The media library's deployed storage settings against an S3 in the VM.
       mediaStoreS3TestRpi = import ./tests/media-store-s3.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiQuiescedSystemModule;
@@ -998,19 +1063,19 @@
       # The borgbase backup restored into a host that lost the receiver's, pw-mgr's and
       # media-store's state.
       backupRestoreTestRpi = import ./tests/backup-restore.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiQuiescedSystemModule;
       };
       bootClockTestRpi = import ./tests/boot-clock.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
       };
       thingspeakTestRpi = import ./tests/thingspeak.nix {
-        nixpkgs = nixrpi;
+        inherit nixpkgs;
         pkgs = pkgsRpi;
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
@@ -1103,6 +1168,28 @@
         required-kernel-modules = rpi5Base.config.system.build.requiredKernelModulesCheck;
         required-firmware = rpi5Base.config.system.build.requiredFirmwareCheck;
         required-device-tree = rpi5Base.config.system.build.requiredDeviceTreeCheck;
+        # The device tree overlays' effects (spec/rpi-features.md "Device tree overlays",
+        # spec/features/rpi/rpi-bootloader.md "Device tree overlays") on the DTBs FDTDIR serves.
+        rpi5-dt-overlays = rpi5Base.config.system.build.rpi5DtOverlayCheck;
+        # U-Boot is built natively (the spec's "aarch64 emulation"), so its checks are here.
+        rpi-uboot-hash = (rpiBootFatFor "aarch64-linux").checks.rpi-uboot-hash;
+        rpi-uboot-config = (rpiBootFatFor "aarch64-linux").checks.rpi-uboot-config;
+        # The spec's u-boot.bin in QEMU raspi4b on a card from the real image builder: env,
+        # ENV_WRITEABLE_LIST, sysboot through btrfs, boot counting, fallback, watchdog.
+        rpi-uboot-raspi4b = rpiUbootRaspi4bFor "aarch64-linux";
+        # The card image's partitions, FAT, environment and btrfs against the spec. Here, not
+        # in eval, because the FAT carries u-boot.bin, an aarch64 build.
+        rpi-image-layout = rpiImageLayoutFor "aarch64-linux";
+        # The Pi's kernel and initrd booting the system from the card's btrfs.
+        rpi-btrfs-boot = import ./tests/rpi-btrfs-boot.nix {
+          inherit nixpkgs;
+          pkgs = pkgsRpi;
+          stateVersion = rpi5Base.config.system.stateVersion;
+          machineModule = rpiSystemModule;
+          bootHardwareModules = [ rpiVendorKernelModule ./hosts/rpi5/boot-hardware.nix ];
+          card = rpiTestCardFor "aarch64-linux";
+          rootFileSystem = rpi5Base.config.fileSystems."/";
+        };
       };
 
       # ---------------------------------------------------------------------------
@@ -1118,8 +1205,8 @@
       #
       # This set closes that gap: the SAME rpi5HostModules the deployed Pi and every
       # aarch64 node compose, on x86 nixpkgs under KVM. That is possible at all because
-      # rpi5HostModules is deliberately hardware-free -- the nixos-raspberrypi modules
-      # (sd-image, raspberry-pi-5.base) are added only by mkRpi5 -- so the host config
+      # rpi5HostModules is deliberately hardware-free -- the boot hardware
+      # (hosts/rpi5/boot-hardware.nix, the vendor kernel) is added only by mkRpi5 -- so the host config
       # itself is arch-neutral apart from the two kernel-coupled options undone below.
       #
       # What it therefore CANNOT catch, and what the aarch64 run remains responsible for:
@@ -1161,7 +1248,7 @@
       };
       # The x86 counterpart of rpiNodeBase: same rpi5HostModules, same specialArgs
       # re-supplied as _module.args, same test-node overrides -- only the kernel
-      # differs. Note the top-level `nixpkgs`/`pkgs` here, not nixrpi/pkgsRpi.
+      # differs. The same nixpkgs as the aarch64 side, the x86 package set (`pkgs`, not pkgsRpi).
       rpi5X86NodeBase = { ... }: {
         imports = rpi5HostModules ++ [
           rpi5X86Kernel
@@ -1185,6 +1272,13 @@
         imports = [ rpi5X86NodeBase ];
         virtualisation.qemu.options = [ (testRtcBase pkgs.coreutils) ];
       };
+      # Twin of rpiDeployedBootModule.
+      rpi5X86DeployedBootModule = { ... }: {
+        imports = [
+          rpi5X86SystemModule
+          (import ./tests/rpi-deployed-boot-node.nix { inherit ((rpiBootFatFor system)) envImage; })
+        ];
+      };
       # One binding for both roles the aarch64 side splits into rpiQuiescedSystemModule
       # and rpiConnectivitySystemModule -- they are textually identical there. Only what
       # cannot work in a VM is off: auto-upgrade needs /etc/nixos, monitoring needs
@@ -1197,7 +1291,7 @@
       };
       # hosts/rpi5's stateVersion without evaluating a system; see hosts/rpi5/state-version.nix
       # for why it is a file. Deliberately NOT rpi5Base.config.system.stateVersion, which the
-      # aarch64 checks use: that would drag a full nixos-raspberrypi evaluation into every x86
+      # aarch64 checks use: that would drag a full aarch64 system evaluation into every x86
       # check process, and the Makefile gives each check its own. Also not
       # nixpkgs.lib.trivial.release -- that is 26.05 while the Pi deploys 24.11, and
       # stateVersion changes module defaults, so the wrong one would quietly test a
@@ -1253,6 +1347,17 @@
       # (see rpi5X86Kernel). Nor do required-firmware and required-device-tree, whose
       # subject only mkRpi5 composes (see hosts/rpi5/hardware-checks.nix).
       rpi5X86Checks = builtins.mapAttrs (_: dropKvm) ({
+        # The U-Boot boot-state machine on the real host config, the driver playing U-Boot.
+        # Arch-independent logic (scripts, units, the env format), so this run decides it.
+        rpi5-x86-boot-trial = rpi5X86Test ./tests/rpi-boot-trial.nix {
+          machineModule = rpi5X86QuiescedModule;
+          inherit ((rpiBootFatFor system)) envImage;
+        };
+        # The boot_trial producer through the real collector and receiver, on the deployed boot
+        # setup. Python and the env format are arch-independent, so this run decides it.
+        rpi5-x86-boot-trial-metrics = rpi5X86Test ./tests/boot-trial-metrics.nix {
+          machineModule = rpi5X86DeployedBootModule;
+        };
         rpi5-x86-doh = rpi5X86Test ./tests/doh.nix {
           machineModule = rpi5X86SystemModule;
           inherit dohStamps;
@@ -1263,11 +1368,11 @@
         };
         rpi5-x86-auto-upgrade = rpi5X86Test ./tests/auto-upgrade-mocked-service.nix {
           autoUpgradeModule = ./modules/auto-upgrade.nix;
-          nodeModule = rpi5X86SystemModule;
+          nodeModule = rpi5X86DeployedBootModule;
           flakeRef = "/etc/nixos#rpi5";
         };
         rpi5-x86-auto-upgrade-reboot = rpi5X86Test ./tests/auto-upgrade-reboot.nix {
-          machineModule = rpi5X86SystemModule;
+          machineModule = rpi5X86DeployedBootModule;
         };
         rpi5-x86-nix-settings = rpi5X86Test ./tests/nix-settings.nix {
           machineModule = rpi5X86SystemModule;
@@ -1283,15 +1388,15 @@
         # aarch64 entries of the same name -- this is the KVM preview, that is the deciding
         # run. All four boot the deployed config.
         rpi5-x86-auto-upgrade-prebuild = rpi5X86Test ./tests/auto-upgrade-prebuild.nix {
-          machineModule = rpi5X86SystemModule;
+          machineModule = rpi5X86DeployedBootModule;
           flakeRef = "/etc/nixos#rpi5";
         };
         rpi5-x86-auto-upgrade-disk-guard = rpi5X86Test ./tests/auto-upgrade-disk-guard.nix {
-          nodeModule = rpi5X86SystemModule;
+          nodeModule = rpi5X86DeployedBootModule;
           flakeRef = "/etc/nixos#rpi5";
         };
         rpi5-x86-nix-gc-upgrade-exclusion = rpi5X86Test ./tests/nix-gc-upgrade-exclusion.nix {
-          machineModule = rpi5X86SystemModule;
+          machineModule = rpi5X86DeployedBootModule;
         };
         rpi5-x86-nix-gc-boot-trigger = rpi5X86Test ./tests/nix-gc-boot-trigger.nix {
           machineModule = rpi5X86SystemModule;
@@ -1557,7 +1662,7 @@
                 staticDir = "${pkgs.emptyDirectory}";
               };
             };
-          toplevel = (mkRpi5 { modules = [ thirdApp ]; }).config.system.build.toplevel;
+          toplevel = (mkRpi5 { modules = [ rpi5PlaceholderHardware thirdApp ]; }).config.system.build.toplevel;
         in
         pkgs.runCommand "e2ee-store-pins-eval" { } ''
           echo ${nixpkgs.lib.escapeShellArg (builtins.unsafeDiscardStringContext toplevel.drvPath)} > $out
@@ -1881,6 +1986,13 @@
         qemu-graphical-eval = qemuGraphicalEval;
         e2ee-store-pins = e2eeStorePinsEval;
         upgrade-plan-parse = upgradePlanParseTest;
+        # The rpi FAT files and env seed against the hashes in the spec. No VM and nothing
+        # aarch64 is built (the mainline DTBs come from cache.nixos.org); U-Boot's own hash is
+        # in the rpi5 set, where it is built natively.
+        rpi-fat-hashes = (rpiBootFatFor system).checks.rpi-fat-hashes;
+        # The deployed boot-state timers, bless checks and boot hardware, which every VM test
+        # has to replace.
+        rpi-boot-deployed = import ./tests/rpi-boot-deployed.nix { inherit pkgs; host = rpi5Base; };
       };
     in
     {
@@ -1893,6 +2005,18 @@
 
       lib.restic = resticLib;
       lib.hosts.rpi5 = mkRpi5;
+      # spec/features/installation.md: the full card image for the rpi5. The machine's own
+      # hardware.nix goes in `modules`, exactly as on the device. Assembled on the build
+      # machine (`buildSystem`); only the system closure is aarch64.
+      #   nix build --impure --expr '(builtins.getFlake "...").lib.images.rpi5 { modules = [ ./hardware.nix ]; }'
+      lib.images.rpi5 = { modules ? [ ], buildSystem ? system }:
+        let rpi = mkRpi5 { inherit modules; }; in
+        import ./lib/rpi-image.nix {
+          pkgs = nixpkgs.legacyPackages.${buildSystem};
+          hostname = rpi.config.networking.hostName;
+          toplevel = rpi.config.system.build.toplevel;
+          fat = rpiBootFatFor buildSystem;
+        };
       lib.hosts.anya-feher-laptop = mkAnyaFeherLaptop;
       # Named check sets for the Makefile's run-checks (SET=...), one per CI leg: the
       # eval-only checks (no machine image, so no KVM), one set per laptop host, the rpi5
@@ -1925,6 +2049,11 @@
 
       packages.${system} = {
         default = qemuVm;
+        # The x86 run of the aarch64 check of the same name, for a laptop: the same test with
+        # an x86 QEMU (only U-Boot itself is built for aarch64). Not in a CI set: x86 runners
+        # cannot build that U-Boot.
+        rpi-uboot-raspi4b = rpiUbootRaspi4bFor system;
+        rpi-image-layout = rpiImageLayoutFor system;
         iroh-pipe = irohPipeFor pkgs;
         # Exposed so the binary can be built on its own, which on the Pi is the difference
         # between one small build and evaluating a whole check inside a 4 GB evaluator -- and

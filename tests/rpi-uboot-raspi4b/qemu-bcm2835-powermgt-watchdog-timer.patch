@@ -1,0 +1,170 @@
+From 21fcfb6046082a06b82c17688634a1b769ee63a0 Mon Sep 17 00:00:00 2001
+From: Marcelo Manzo <marcelomanzo@gmail.com>
+Date: Tue, 11 Aug 2026 20:14:11 +0100
+Subject: [PATCH] hw/misc/bcm2835_powermgt: implement a real watchdog timer
+
+The RSTC register's write-config bits (0x30) being set to the
+"full reset" value (0x20) does not mean "reset now" -- it arms the
+hardware watchdog so that a reset happens if the WDOG countdown
+register is not refreshed before it expires. The previous
+implementation treated any such RSTC write as an immediate reset,
+regardless of the WDOG value.
+
+This is dormant on older/lighter userspace (nothing in Bullseye's
+default boot touches these registers this way), but modern systemd
+(observed with Debian 13/Trixie's systemd 257) writes to RSTC as part
+of routine early-boot watchdog probing. With the old code, this fires
+an immediate reset a few seconds into boot; combined with -no-reboot
+this looks exactly like a QEMU crash (clean exit, no panic, no guest
+reboot message) with the last log line being the RSTC/WDOG write.
+
+Fix this by actually implementing the watchdog as a QEMUTimer: writes
+to RSTC/WDOG (re)compute the timeout from the WDOG register (in units
+of 1/65536 s, per the real hardware) and arm a timer for that many
+nanoseconds out; only when the timer actually fires do we request a
+system reset or shutdown, matching real hardware behavior. Clearing
+the write-config bits or the WDOG value disarms the timer, and reset
+disarms it too.
+
+Verified against real Raspberry Pi OS images under the patched
+raspi4b machine: Bullseye (5.15) and Bookworm (6.12) never exercised
+this path either way; Trixie (6.18, systemd 257) no longer crashes at
+boot and reaches a working login/SSH state.
+
+This is a migration compatibility break for the raspi boards.
+
+Signed-off-by: Marcelo Manzo <marcelomanzo@gmail.com>
+[PMM: bump vmstate version IDs, note migration break in commit msg]
+Reviewed-by: Peter Maydell <peter.maydell@linaro.org>
+Signed-off-by: Peter Maydell <peter.maydell@linaro.org>
+---
+ hw/misc/bcm2835_powermgt.c         | 53 ++++++++++++++++++++++--------
+ include/hw/misc/bcm2835_powermgt.h |  2 ++
+ 2 files changed, 42 insertions(+), 13 deletions(-)
+
+diff --git a/hw/misc/bcm2835_powermgt.c b/hw/misc/bcm2835_powermgt.c
+index 3ec7abad0e061..7b01be48bb7f9 100644
+--- a/hw/misc/bcm2835_powermgt.c
++++ b/hw/misc/bcm2835_powermgt.c
+@@ -19,10 +19,40 @@
+ #define PASSWORD_MASK 0xff000000
+ 
+ #define R_RSTC 0x1c
+-#define V_RSTC_RESET 0x20
++#define V_RSTC_WRCFG_MASK 0x30
++#define V_RSTC_FULL_RESET 0x20
+ #define R_RSTS 0x20
+ #define V_RSTS_POWEROFF 0x555 /* Linux uses partition 63 to indicate halt. */
+ #define R_WDOG 0x24
++#define V_WDOG_TIME_MASK 0xfffff
++#define WDOG_TICKS_PER_SECOND 65536
++
++static void bcm2835_powermgt_expire(void *opaque)
++{
++    BCM2835PowerMgtState *s = opaque;
++
++    if ((s->rsts & 0xfff) == V_RSTS_POWEROFF) {
++        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
++    } else {
++        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++    }
++}
++
++static void bcm2835_powermgt_update_wdog(BCM2835PowerMgtState *s)
++{
++    uint64_t timeout_ns;
++
++    if ((s->rstc & V_RSTC_WRCFG_MASK) != V_RSTC_FULL_RESET ||
++        s->wdog == 0) {
++        timer_del(s->wdog_timer);
++        return;
++    }
++
++    timeout_ns = muldiv64(s->wdog, NANOSECONDS_PER_SECOND,
++                          WDOG_TICKS_PER_SECOND);
++    timer_mod(s->wdog_timer,
++              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + timeout_ns);
++}
+ 
+ static uint64_t bcm2835_powermgt_read(void *opaque, hwaddr offset,
+                                       unsigned size)
+@@ -70,13 +100,7 @@ static void bcm2835_powermgt_write(void *opaque, hwaddr offset,
+     switch (offset) {
+     case R_RSTC:
+         s->rstc = value;
+-        if (value & V_RSTC_RESET) {
+-            if ((s->rsts & 0xfff) == V_RSTS_POWEROFF) {
+-                qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
+-            } else {
+-                qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+-            }
+-        }
++        bcm2835_powermgt_update_wdog(s);
+         break;
+     case R_RSTS:
+         qemu_log_mask(LOG_UNIMP,
+@@ -84,9 +108,8 @@ static void bcm2835_powermgt_write(void *opaque, hwaddr offset,
+         s->rsts = value;
+         break;
+     case R_WDOG:
+-        qemu_log_mask(LOG_UNIMP,
+-                      "bcm2835_powermgt_write: WDOG\n");
+-        s->wdog = value;
++        s->wdog = value & V_WDOG_TIME_MASK;
++        bcm2835_powermgt_update_wdog(s);
+         break;
+ 
+     default:
+@@ -107,12 +130,13 @@ static const MemoryRegionOps bcm2835_powermgt_ops = {
+ 
+ static const VMStateDescription vmstate_bcm2835_powermgt = {
+     .name = TYPE_BCM2835_POWERMGT,
+-    .version_id = 1,
+-    .minimum_version_id = 1,
++    .version_id = 2,
++    .minimum_version_id = 2,
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINT32(rstc, BCM2835PowerMgtState),
+         VMSTATE_UINT32(rsts, BCM2835PowerMgtState),
+         VMSTATE_UINT32(wdog, BCM2835PowerMgtState),
++        VMSTATE_TIMER_PTR(wdog_timer, BCM2835PowerMgtState),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+@@ -124,6 +148,8 @@ static void bcm2835_powermgt_init(Object *obj)
+     memory_region_init_io(&s->iomem, obj, &bcm2835_powermgt_ops, s,
+                           TYPE_BCM2835_POWERMGT, 0x200);
+     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
++    s->wdog_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                 bcm2835_powermgt_expire, s);
+ }
+ 
+ static void bcm2835_powermgt_reset(DeviceState *dev)
+@@ -134,6 +160,7 @@ static void bcm2835_powermgt_reset(DeviceState *dev)
+     s->rstc = 0x00000102;
+     s->rsts = 0x00001000;
+     s->wdog = 0x00000000;
++    timer_del(s->wdog_timer);
+ }
+ 
+ static void bcm2835_powermgt_class_init(ObjectClass *klass, const void *data)
+diff --git a/include/hw/misc/bcm2835_powermgt.h b/include/hw/misc/bcm2835_powermgt.h
+index fb0740c01ec1b..d1903a9cce205 100644
+--- a/include/hw/misc/bcm2835_powermgt.h
++++ b/include/hw/misc/bcm2835_powermgt.h
+@@ -12,6 +12,7 @@
+ #define BCM2835_POWERMGT_H
+ 
+ #include "hw/core/sysbus.h"
++#include "qemu/timer.h"
+ #include "qom/object.h"
+ 
+ #define TYPE_BCM2835_POWERMGT "bcm2835-powermgt"
+@@ -24,6 +25,7 @@ struct BCM2835PowerMgtState {
+     uint32_t rstc;
+     uint32_t rsts;
+     uint32_t wdog;
++    QEMUTimer *wdog_timer;
+ };
+ 
+ #endif

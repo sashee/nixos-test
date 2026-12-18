@@ -1,0 +1,48 @@
+From 7e0b2296c5d8e6ae0325f32c2c879ca2aba83ed5 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Marc-Andr=C3=A9=20Lureau?= <marcandre.lureau@redhat.com>
+Date: Sun, 6 Sep 2026 12:53:35 +0400
+Subject: [PATCH] hw/misc/bcm2835_powermgt: free wdog timer on finalize
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The wdog_timer allocated in instance_init  is causing ASAN to report a
+leak when the object is destroyed (e.g. during qom-test and
+device-introspect-test).
+
+Add an instance_finalize handler to free it.
+
+Fixes: 21fcfb604608 ("hw/misc/bcm2835_powermgt: implement a real watchdog timer")
+Signed-off-by: Marc-André Lureau <marcandre.lureau@redhat.com>
+Reviewed-by: Peter Maydell <peter.maydell@linaro.org>
+Signed-off-by: Peter Maydell <peter.maydell@linaro.org>
+---
+ hw/misc/bcm2835_powermgt.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/hw/misc/bcm2835_powermgt.c b/hw/misc/bcm2835_powermgt.c
+index 7b01be48bb7f9..1de5a55a4f5bb 100644
+--- a/hw/misc/bcm2835_powermgt.c
++++ b/hw/misc/bcm2835_powermgt.c
+@@ -152,6 +152,13 @@ static void bcm2835_powermgt_init(Object *obj)
+                                  bcm2835_powermgt_expire, s);
+ }
+ 
++static void bcm2835_powermgt_finalize(Object *obj)
++{
++    BCM2835PowerMgtState *s = BCM2835_POWERMGT(obj);
++
++    timer_free(s->wdog_timer);
++}
++
+ static void bcm2835_powermgt_reset(DeviceState *dev)
+ {
+     BCM2835PowerMgtState *s = BCM2835_POWERMGT(dev);
+@@ -177,6 +184,7 @@ static const TypeInfo bcm2835_powermgt_info = {
+     .instance_size = sizeof(BCM2835PowerMgtState),
+     .class_init    = bcm2835_powermgt_class_init,
+     .instance_init = bcm2835_powermgt_init,
++    .instance_finalize = bcm2835_powermgt_finalize,
+ };
+ 
+ static void bcm2835_powermgt_register_types(void)

@@ -72,8 +72,14 @@ let
   flakeGood = mkFlake { };
   flakeMidFails = mkFlake { midFails = true; };
 
+  # The rebuild after the prebuild, mocked. On a node with its own install step (the rpi boot
+  # loader) the upgrade evaluates, builds and sets the profile itself -- that part stays real
+  # -- and only the install step is mocked: the toplevels here are not systems.
   fakeNixosRebuild = pkgs.writeShellScriptBin "nixos-rebuild" ''
-    echo "fake nixos-rebuild: $*"
+    echo "fake rebuild (nixos-rebuild): $*"
+  '';
+  fakeInstall = pkgs.writeShellScript "fake-install" ''
+    echo "fake rebuild (install step): $*"
   '';
 in
 nixpkgs.lib.nixos.runTest {
@@ -81,7 +87,7 @@ nixpkgs.lib.nixos.runTest {
   hostPkgs = pkgs;
   inherit globalTimeout;
 
-  nodes.machine = { lib, ... }: {
+  nodes.machine = { config, lib, ... }: {
     imports = [ machineModule ];
 
     # Normal priority, to break a tie: host configs and the test framework's network.nix both
@@ -116,6 +122,8 @@ nixpkgs.lib.nixos.runTest {
 
     # Only the rebuild is mocked: the prebuild under test is the real one.
     system.build.nixos-rebuild = lib.mkForce fakeNixosRebuild;
+    common.autoUpgrade.installCommand =
+      lib.mkIf (config.common.rpiBootloader.enable or false) (lib.mkForce "${fakeInstall}");
 
     environment.systemPackages = [ pkgs.git ];
 
@@ -207,6 +215,8 @@ nixpkgs.lib.nixos.runTest {
         # building nothing and falling back to one monolithic (OOM-prone) build.
         assert "building 4 derivations, one per nix process" in log, log
         assert "all 4 derivations built" in log, log
+        # ...and then the rebuild ran on the built plan.
+        assert "fake rebuild" in log, log
 
     with subtest("built in dependency order"):
         assert built_names() == ["obo-cores", "obo-leaf", "obo-mid", "obo-top"], built_names()
@@ -287,6 +297,6 @@ nixpkgs.lib.nixos.runTest {
         # correctly excluded. obo-mid fails, so obo-top -- which depends on it -- must never
         # be attempted, and the rebuild must not run on a half-built system.
         assert built_names() == ["obo-mid"], built_names()
-        assert "fake nixos-rebuild" not in upgrade_log(), upgrade_log()
+        assert "fake rebuild" not in upgrade_log(), upgrade_log()
   '';
 }
