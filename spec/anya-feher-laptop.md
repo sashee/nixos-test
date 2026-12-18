@@ -1,5 +1,13 @@
 # Features for the host anya-feher-laptop
 
+## Information
+
+* hostname: `anya-feher-laptop`
+
+## Installation
+
+* [](./features/installation.md)
+
 ## System
 
 * [](./features/system/system.md)
@@ -15,6 +23,10 @@
         * why? => fstrim otherwise can't work
 * bluetooth disabled
 * keyboard layout: Hungarian default, easy switch to Colemak
+
+## Partitions
+
+* [](./features/partitions/main.md)
 
 ## Wifi
 

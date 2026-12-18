@@ -1,5 +1,13 @@
 # Features for the RPI 5
 
+## Information
+
+* hostname: `nixos-rpi5`
+
+## Installation
+
+* [](./features/installation.md)
+
 ## System
 
 * [](./features/system/system.md)
@@ -8,6 +16,7 @@
 * vm.dirty_background_bytes = 16777216
 * bluetooth enabled
 * journal max size = 256M
+* kernel is coming from https://github.com/nvmd/nixos-raspberrypi
 
 ### Checked requirements
 
@@ -18,6 +27,40 @@
 * device tree:
     * node exists, enabled, its compatible list contains the given string
     * [](./features/rpi/required-device-tree.txt)
+
+### Kernel command line
+
+* tryboot still works
+    * reboot=w
+* optimizations, vendor defaults
+    * coherent_pool=1M
+    * pci=pcie_bus_safe
+    * numa_policy=interleave
+    * numa=fake=8
+* only the debug connector outputs messages
+    * console=ttyAMA10,115200
+* plus what NixOS adds by default
+
+### Device tree overlays
+
+* cooling fan enabled:
+    * /cooling_fan and the RP1 PWM (pwm@9c000) get status = "okay"
+* wifi@1: local-mac-address => from hardware.nix
+* bluetooth: local-bd-address => from hardware.nix
+
+## Hardware.nix
+
+* these are inputs for the system in build time
+* defined on the machine itself, the build fails if any of them are missing
+
+* bluetooth MAC address
+* wifi MAC address
+
+## Partitions
+
+* [](./features/partitions/main.md)
+* the initial size of the main partition can not be more than 28GiB
+* root is mounted from `/dev/disk/by-path/platform-1000fff000.mmc-part2`
 
 ## Wifi
 
@@ -43,7 +86,7 @@
 ## Auto upgrade
 
 * [](./features/auto-upgrade.md)
-* reboot if a new generation was created
+* reboot if the new boot target is different from the booted system
 
 ## Auto GC
 
@@ -110,8 +153,13 @@
 
 ## Auto-reboot
 
-* every 10 minutes it tries to resolve a DNS address
-* if it hasn't succeeded in 3 hours then reboot
+* network-based watchdog
+    * every 10 minutes it tries to resolve a DNS address
+    * if it hasn't succeeded in 3 hours then reboot
+
+## Bootloader
+
+* [](./features/rpi/rpi-bootloader.md)
 
 ## Backups
 

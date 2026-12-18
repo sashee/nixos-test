@@ -116,3 +116,5 @@ ch341
 cp210x
 pl2303
 
+# btrfs
+btrfs
