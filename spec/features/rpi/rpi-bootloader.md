@@ -176,7 +176,8 @@
     * upgrade_available == 1 && !(bootcount == 0 || /boot/normal == /boot/fallback)
         * if true => skip the update
 * build the new generation
-* run the install step with the new generation
+* if the new toplevel != /boot/normal
+    * run the install step with the new generation
 
 #### Install step
 
