@@ -29,6 +29,9 @@
 # replaced is only what a test has to control: the GC's sweep, the prebuild's duration, and
 # the rebuild itself.
 let
+  # A node with its own install step (the rpi boot loader, tests/rpi-deployed-boot-node.nix)
+  # never calls this: its update builds the node's stand-in flake and runs the real install
+  # step, which is quick.
   fakeNixosRebuild = pkgs.writeShellScriptBin "nixos-rebuild" ''
     echo "fake nixos-rebuild: $*"
   '';

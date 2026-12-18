@@ -132,8 +132,14 @@ let
   flakeGreedy = mkFlake { midBuild = greedyBuild; };
   flakeSlow = mkFlake { midBuild = slowBuild; };
 
+  # The rebuild after the prebuild, mocked. On a node with its own install step (the rpi boot
+  # loader) the upgrade evaluates, builds and sets the profile itself -- that part stays real
+  # -- and only the install step is mocked: the toplevels here are not systems.
   fakeNixosRebuild = pkgs.writeShellScriptBin "nixos-rebuild" ''
-    echo "fake nixos-rebuild: $*"
+    echo "fake rebuild (nixos-rebuild): $*"
+  '';
+  fakeInstall = pkgs.writeShellScript "fake-install" ''
+    echo "fake rebuild (install step): $*"
   '';
 
   # Small on purpose: the greedy derivation writes synchronously at roughly SD-card speed, so
@@ -149,7 +155,7 @@ nixpkgs.lib.nixos.runTest {
   hostPkgs = pkgs;
   inherit globalTimeout;
 
-  nodes.machine = { lib, pkgs, ... }: {
+  nodes.machine = { config, lib, pkgs, ... }: {
     imports = [ nodeModule ];
 
     # Stands in for df inside the unit's mount namespace; see install_df_stub below for why a
@@ -224,6 +230,8 @@ nixpkgs.lib.nixos.runTest {
 
     # Only the rebuild is mocked: the prebuild under test is the real one.
     system.build.nixos-rebuild = lib.mkForce fakeNixosRebuild;
+    common.autoUpgrade.installCommand =
+      lib.mkIf (config.common.rpiBootloader.enable or false) (lib.mkForce "${fakeInstall}");
 
     environment.systemPackages = [ pkgs.git ];
 
@@ -395,6 +403,7 @@ nixpkgs.lib.nixos.runTest {
         log = upgrade_log()
         assert "all 3 derivations built" in log, log
         assert built_names() == ["guard-small", "guard-mid", "guard-top"], built_names()
+        assert "fake rebuild" in log, log
 
     with subtest("the upgrade's builds run in the nix slice, inside the upgrade's own unit"):
         # spec/features/system/system.md, "Nix CPU and IO scheduling", on the deployed config.
@@ -440,7 +449,7 @@ nixpkgs.lib.nixos.runTest {
         # correctly excluded; guard-mid is killed, so guard-top -- which depends on it -- must
         # never be attempted, and the rebuild must not run on a half-built system.
         assert built_names() == ["guard-mid"], built_names()
-        assert "fake nixos-rebuild" not in upgrade_log(), upgrade_log()
+        assert "fake rebuild" not in upgrade_log(), upgrade_log()
 
     with subtest("the killed build's partial output is reclaimed"):
         # The floor is a trigger, not a barrier: the build keeps writing until nix

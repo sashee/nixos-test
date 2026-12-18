@@ -16,6 +16,9 @@ let
 
   # Mocked nixos-rebuild: simulate a kernel-changing upgrade by pointing the system
   # profile at fakeTarget (the real thing builds+activates a new boot generation).
+  # A node with its own install step (the rpi boot loader, tests/rpi-deployed-boot-node.nix)
+  # never calls it: there the real update runs -- gate, build of the stand-in flake, profile,
+  # install step -- and the reboot rule compares against /boot/normal.
   fakeNixosRebuild = pkgs.writeShellScriptBin "nixos-rebuild" ''
     exec ${pkgs.nix}/bin/nix-env -p /nix/var/nix/profiles/system --set ${fakeTarget}
   '';
@@ -49,7 +52,9 @@ nixpkgs.lib.nixos.runTest {
     systemd.services.nix-gc.script = lib.mkForce "${pkgs.coreutils}/bin/true";
   };
 
-  testScript = ''
+  testScript = { nodes, ... }: let
+    installPath = nodes.machine.common.autoUpgrade.installCommand != null;
+  in ''
     machine.start()
     machine.wait_for_unit("multi-user.target")
 
@@ -66,7 +71,14 @@ nixpkgs.lib.nixos.runTest {
     machine.wait_until_succeeds("test -e /run/systemd/shutdown/scheduled", timeout=30)
 
     machine.succeed("shutdown -c || true")
-  '' else ''
+  '' + (if installPath then ''
+    # It was the install step that moved the boot target and armed U-Boot, and the profile
+    # followed.
+    normal = machine.succeed("readlink -f /boot/normal").strip()
+    assert normal.endswith("-stand-in-update-system"), normal
+    assert machine.succeed("readlink -f /nix/var/nix/profiles/system").strip() == normal
+    assert machine.succeed("rpi-boot-env -n upgrade_available").strip() == "1"
+  '' else "") else ''
     # The upgrade completes and stages the new generation, but the machine must
     # stay up: activation waits for the next manual reboot (operation = "boot").
     machine.wait_until_succeeds("systemctl show nixos-upgrade.service -p ActiveState --value | grep -F inactive")
