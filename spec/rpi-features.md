@@ -24,9 +24,10 @@
     * [](./features/rpi/required-modules.txt)
 * these firmware files have to be present (compressed or not) in the firmware directory:
     * [](./features/rpi/required-firmware.txt)
-* device tree:
+* device tree, in every DTB U-Boot can load:
     * node exists, enabled, its compatible list contains the given string
-    * [](./features/rpi/required-device-tree.txt)
+        * [](./features/rpi/required-device-tree.txt)
+    * every setting of the device tree overlays holds
 
 ### Kernel command line
 
