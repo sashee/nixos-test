@@ -26,8 +26,8 @@
 * config.txt (`sha256-RnP0ySKil8KL1a9jIws9bwjdAfqfnPTGRy7OJdXi720=`)
 * u-boot.bin (`sha256-9NWX8lvAMF2l7eTZACz5GPZoYpINgx+EjFzN806j5Q0=`)
 * dtb
-    * bcm2712-rpi-5-b.dtb (`sha256-NTZ0v6OZ1pYp0iPWUacm9S8iaOELutegvZfxZZQti2k=`)
-    * bcm2712-d-rpi-5-b.dtb (`sha256-FqPjIWEC/P1F1SvF1GgLdP/HkUBNAvgxOk5uTVTPO7Y=`)
+    * bcm2712-rpi-5-b.dtb (`sha256-/PuuxassRZNG7bwOkQeQ+MjLOkCutzPG2tuSVbORBkg=`)
+    * bcm2712-d-rpi-5-b.dtb (`sha256-NYoaTtnennNsR4QSlMuVv57aTVB5lOVOqkkRc7CuaBI=`)
 * firmware
     * pieeprom.upd (`sha256-89GsSYh79d5dW1B31FBzZJYtzrA97cW/jDZPFXjhS3c=`)
     * pieeprom.sig (`sha256-d0TzgCoiZU2pzAnQ8q/YKUXFqAxKDK4kS5oUPTpDgyI=`)
@@ -88,6 +88,10 @@
 * from the mainline kernel (`linux_7_3`, nixpkgs revision `f13cc2263db2091fb4650f8029eb334455cbde33`)
     * bcm2712-rpi-5-b.dtb
     * bcm2712-d-rpi-5-b.dtb
+
+* modifications, in this order (`fdtput`, nixpkgs revision `f13cc2263db2091fb4650f8029eb334455cbde33`):
+    * /aliases: watchdog = "/soc@107c000000/watchdog@7d200000"
+    * /soc@107c000000/watchdog@7d200000: early-watchdog (empty property)
 
 #### u-boot.bin
 
@@ -230,6 +234,13 @@
 ### Kernel
 
 * kernel, initrd, and the device tree all come from the generation, not from the FAT partition
+
+#### Device tree overlays
+
+* DMA controllers that might interfere with the firmware are disabled
+    * /axi/dma@10000, /axi/dma@10600: status = disabled
+* EEPROM SPI is disabled as it uses DMA:
+    * /soc@107c000000/spi@7d004000: status = disabled
 
 #### extlinux.conf
 
