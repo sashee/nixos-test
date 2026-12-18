@@ -86,7 +86,7 @@
 ## Auto upgrade
 
 * [](./features/auto-upgrade.md)
-* reboot if a new generation was installed
+* reboot if the new boot target is different from the booted system
 
 ## Auto GC
 
