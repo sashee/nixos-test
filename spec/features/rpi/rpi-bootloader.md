@@ -181,6 +181,7 @@
         * if true => skip the update
 * build the new generation
 * if the new toplevel != /boot/normal
+    * set the system profile to the new toplevel
     * run the install step with the new generation
 
 #### Install step
