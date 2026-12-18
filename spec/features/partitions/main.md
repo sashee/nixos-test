@@ -24,6 +24,7 @@
         * @/nix => /nix
         * @/swap => /swap
         * @/home => /home
+* all files outside the /home is owned by root:root initially
 * sysfs settings after every boot:
     * /sys/fs/btrfs/${uuid}/allocation/data/dynamic_reclaim = 1
     * /sys/fs/btrfs/${uuid}/allocation/data/periodic_reclaim = 1
