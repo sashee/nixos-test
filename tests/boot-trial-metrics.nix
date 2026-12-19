@@ -121,12 +121,28 @@ nixpkgs.lib.nixos.runTest {
         assert attributes["resource.attributes.boot_id"] == boot_id, attributes
         assert attributes["scope.name"] == "boot-trial-metrics", attributes
 
-    with subtest("an armed trial: the counters, and normal no longer the booted system"):
+    with subtest("a running trial: the counters, booted is normal and not the fallback"):
         machine.succeed(
             f"${pkgs.ubootTools}/bin/fw_setenv -c {fw_config} upgrade_available 1",
             f"${pkgs.ubootTools}/bin/fw_setenv -c {fw_config} bootcount 2",
-            # Any other store path will do: only the comparison is reported.
+            # The last blessed generation. Any other store path will do: only the comparison
+            # is reported.
+            "ln -sfn ${pkgs.hello} /boot/fallback",
+        )
+        body = produce()["body"]
+        assert body == {
+            "fw_readable": True,
+            "upgrade_available": 1,
+            "bootcount": 2,
+            "booted_system": booted,
+            "booted_is_normal": True,
+            "booted_is_fallback": False,
+        }, body
+
+    with subtest("an install pending: normal no longer the booted system, booted the fallback"):
+        machine.succeed(
             "ln -sfn ${pkgs.hello} /boot/normal",
+            f"ln -sfn {booted} /boot/fallback",
         )
         body = produce()["body"]
         assert body == {
