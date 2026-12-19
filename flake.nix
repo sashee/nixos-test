@@ -1151,6 +1151,17 @@
         inverter-monitoring = inverterMonitoringTestRpi;
         bms-monitoring = bmsMonitoringTestRpi;
         thingspeak = thingspeakTestRpi;
+        # The Pi's kernel and initrd booting the system from the card's btrfs. A VM test, so
+        # here, inside dropKvm: the arm runner has no KVM.
+        rpi-btrfs-boot = import ./tests/rpi-btrfs-boot.nix {
+          inherit nixpkgs;
+          pkgs = pkgsRpi;
+          stateVersion = rpi5Base.config.system.stateVersion;
+          machineModule = rpiSystemModule;
+          bootHardwareModules = [ rpiVendorKernelModule ./hosts/rpi5/boot-hardware.nix ];
+          card = rpiTestCardFor "aarch64-linux";
+          rootFileSystem = rpi5Base.config.fileSystems."/";
+        };
       } // (nixpkgs.lib.mapAttrs'
         (name: test: nixpkgs.lib.nameValuePair "nix-utils-${name}" test)
         rpiNixUtilsTests)
@@ -1180,16 +1191,6 @@
         # The card image's partitions, FAT, environment and btrfs against the spec. Here, not
         # in eval, because the FAT carries u-boot.bin, an aarch64 build.
         rpi-image-layout = rpiImageLayoutFor "aarch64-linux";
-        # The Pi's kernel and initrd booting the system from the card's btrfs.
-        rpi-btrfs-boot = import ./tests/rpi-btrfs-boot.nix {
-          inherit nixpkgs;
-          pkgs = pkgsRpi;
-          stateVersion = rpi5Base.config.system.stateVersion;
-          machineModule = rpiSystemModule;
-          bootHardwareModules = [ rpiVendorKernelModule ./hosts/rpi5/boot-hardware.nix ];
-          card = rpiTestCardFor "aarch64-linux";
-          rootFileSystem = rpi5Base.config.fileSystems."/";
-        };
       };
 
       # ---------------------------------------------------------------------------
