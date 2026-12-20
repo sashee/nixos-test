@@ -1,5 +1,11 @@
 name: Update flake
 
+# Nightly: move every input to its latest commit (`nix flake update`); commit
+# that, run every check against the commit, and push exactly that commit to
+# main if they all pass. The commit travels between jobs as a git bundle
+# (.github/actions/candidate), so what lands is the commit that was tested,
+# with the same id. A night with nothing to update skips the checks and the
+# push.
 on:
   schedule:
     - cron: "17 1 * * *"
@@ -14,10 +20,13 @@ concurrency:
 
 jobs:
   lock:
-    # Update the lock file and publish it as an artifact. Kept small so the check
-    # legs below, which all fan out from here, can start as soon as the lock is
-    # ready.
+    # Update the lock file, commit it and publish the commit as a bundle. Kept
+    # small so the check legs below, which all fan out from here, can start as
+    # soon as the commit is ready.
     runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.update.outputs.changed }}
+      commit: ${{ steps.commit.outputs.commit }}
 
     steps:
       - name: Checkout
@@ -37,17 +46,44 @@ jobs:
             accept-flake-config = true
 
       - name: Update lock file
-        run: nix flake update
+        id: update
+        run: |
+          nix flake update
+          if git diff --quiet -- flake.lock; then
+            changed=false
+          else
+            changed=true
+          fi
+          git diff --stat -- flake.lock
+          echo "changed: $changed"
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
-      - name: Upload updated lock
+      - name: Commit and bundle the update
+        id: commit
+        if: steps.update.outputs.changed == 'true'
+        # A local commit only (this job cannot push); the commit job pushes it
+        # once the checks pass. The bundle holds just the new commit: every
+        # job's checkout of github.sha already has its parent.
+        run: |
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "update flake lock" -- flake.lock
+          git bundle create "$RUNNER_TEMP/candidate.bundle" HEAD "^$GITHUB_SHA"
+          commit=$(git rev-parse HEAD)
+          echo "candidate commit $commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Upload candidate
+        if: steps.update.outputs.changed == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: flake-lock
-          path: flake.lock
+          name: flake-candidate
+          path: ${{ runner.temp }}/candidate.bundle
           if-no-files-found: error
+          retention-days: 7
 
   checks:
-    # Verify every check set against the UPDATED lock -- the same legs and the
+    # Verify every check set against the candidate commit -- the same legs and the
     # same shard split ci.yml runs, because this workflow gates an UNREVIEWED
     # auto-commit to main: whatever CI would run on a PR has to run here too, or a
     # nixpkgs bump could land something the next PR then fails on. The rpi5 legs
@@ -56,8 +92,10 @@ jobs:
     # breaks hosts/rpi5 against THIS flake's nixpkgs. Each rpi5 shard compiles the
     # kernel for the updated lock itself; see the checks job in ci.yml for the
     # shard split, and for why hoisting that build out saves no wall clock.
+    # Skipped when nothing changed, which skips the commit too.
     name: checks (${{ matrix.set }}${{ matrix.shard && format(' {0}', matrix.shard) || '' }})
     needs: [lock]
+    if: needs.lock.outputs.changed == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -97,11 +135,11 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Use updated lock
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+      - name: Use candidate commit
+        uses: ./.github/actions/candidate
         with:
-          name: flake-lock
-          path: .
+          artifact: flake-candidate
+          commit: ${{ needs.lock.outputs.commit }}
 
       - uses: ./.github/actions/nix-runner
 
@@ -113,33 +151,27 @@ jobs:
   commit:
     # Only reached if every check leg passed -- the same job ci.yml's automerge
     # gates on.
-    needs: [checks]
+    needs: [lock, checks]
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
-        # Same commit the tests ran against (NOT current main). Credentials
-        # stay persisted here: this job pushes.
+        # The candidate's parent, NOT current main. Credentials stay persisted
+        # here: this job pushes.
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ github.sha }}
 
-      - name: Use updated lock
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+      - name: Use candidate commit
+        uses: ./.github/actions/candidate
         with:
-          name: flake-lock
-          path: .
+          artifact: flake-candidate
+          commit: ${{ needs.lock.outputs.commit }}
 
-      - name: Commit updated lock file
-        run: |
-          if git diff --quiet -- flake.lock; then
-            exit 0
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add flake.lock
-          git commit -m "update flake lock"
-          # Non-force push from the tested commit: rejected (non-fast-forward)
-          # if main moved during the run, so an untested combination never lands.
-          git push origin HEAD:main
+      - name: Push the tested commit
+        env:
+          COMMIT: ${{ needs.lock.outputs.commit }}
+        # Non-force: rejected (non-fast-forward) if main moved during the run,
+        # so an untested combination never lands. The next night's run tries
+        # again from the new head.
+        run: git push origin "${COMMIT}:refs/heads/main"

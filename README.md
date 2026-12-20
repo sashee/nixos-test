@@ -87,9 +87,12 @@ Disable the timer on non-laptop systems with:
 common.autoUpgrade.enable = false;
 ```
 
-`.github/workflows/update-flake.yml` updates `flake.lock` daily, runs every check
-set one check at a time (the same legs, sharding and `make run-checks` invocation
-CI uses), and commits the lock file only when they all pass.
+`.github/workflows/update-flake.yml` updates `flake.lock` daily and commits it,
+runs every check set one check at a time against that commit (the same legs,
+sharding and `make run-checks` invocation CI uses), and pushes exactly that
+commit to `main` only when they all pass. The commit reaches the other jobs as a
+git bundle (`.github/actions/candidate`), so its id stays the same from the
+checks to `main`.
 Hosts that point a local input at this repository can advance to those validated
 commits when their local upgrade timer updates `/etc/nixos/flake.lock`.
 
