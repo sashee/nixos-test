@@ -110,6 +110,10 @@ in
       "numa_policy=interleave"
       "numa=fake=8"
       "console=ttyAMA10,115200"
+      # The kernel has SERIAL_8250_RUNTIME_UARTS=0: without this the Bluetooth UART
+      # (bcm7271-uart) gets no 8250 port and hci0 never appears. The firmware used to add it;
+      # U-Boot does not.
+      "8250.nr_uarts=1"
       # spec/features/rpi/rpi-bootloader.md, "Watchdog"
       "bcm2835_wdt.nowayout=1"
     ];
