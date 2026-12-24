@@ -40,6 +40,8 @@
     * numa=fake=8
 * only the debug connector outputs messages
     * console=ttyAMA10,115200
+* bluetooth needs this
+    * 8250.nr_uarts=1
 * plus what NixOS adds by default
 
 ### Device tree overlays

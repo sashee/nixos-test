@@ -59,7 +59,7 @@ let
   root = cfg.fileSystems."/";
   wantParams = [
     "reboot=w" "coherent_pool=1M" "pci=pcie_bus_safe" "numa_policy=interleave" "numa=fake=8"
-    "console=ttyAMA10,115200" "bcm2835_wdt.nowayout=1" "watchdog.open_timeout=300"
+    "console=ttyAMA10,115200" "8250.nr_uarts=1" "bcm2835_wdt.nowayout=1" "watchdog.open_timeout=300"
   ];
   hardware =
     lib.optional (!cfg.common.rpiBootloader.enable) "the U-Boot boot-state machine is off"
