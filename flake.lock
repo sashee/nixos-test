@@ -50,11 +50,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797788538,
-        "narHash": "sha256-UGLwBH9Yo2xpByPFSk4+tQCXqYMl8YhG7cx9BZJCIYs=",
+        "lastModified": 1797924876,
+        "narHash": "sha256-mSalFNvQ7ciE1taHluz9CZzIUyEkdBVXjWEr3Js4zGY=",
         "owner": "sashee",
         "repo": "e2ee-store",
-        "rev": "ecd511c93ecde471ece02dae2513290bc152c5a0",
+        "rev": "f6c2dd841db7beae714b98681b9abae0b9da92f5",
         "type": "github"
       },
       "original": {
@@ -71,11 +71,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797788538,
-        "narHash": "sha256-UGLwBH9Yo2xpByPFSk4+tQCXqYMl8YhG7cx9BZJCIYs=",
+        "lastModified": 1797924876,
+        "narHash": "sha256-mSalFNvQ7ciE1taHluz9CZzIUyEkdBVXjWEr3Js4zGY=",
         "owner": "sashee",
         "repo": "e2ee-store",
-        "rev": "ecd511c93ecde471ece02dae2513290bc152c5a0",
+        "rev": "f6c2dd841db7beae714b98681b9abae0b9da92f5",
         "type": "github"
       },
       "original": {
@@ -130,11 +130,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797925040,
-        "narHash": "sha256-G04+7++kwmlnOGKhtE3aNFTC7vrLANgVLUj37jb05D8=",
+        "lastModified": 1798010272,
+        "narHash": "sha256-SY8Ub1ef00991ZyNcSMJIFtQ+jfuFdsgMEH+O7Io7OM=",
         "owner": "sashee",
         "repo": "media-store",
-        "rev": "c26a48d4131fdde62f28dd0fa7256bfa00817a29",
+        "rev": "ed3e8ee46533c9f8c35acd19254cfe44cbb87f71",
         "type": "github"
       },
       "original": {
@@ -286,11 +286,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797924799,
-        "narHash": "sha256-W+d9t2KH8ZNsXZ7CLma2wzkHjav0kaZojn8RyZb/jCA=",
+        "lastModified": 1798010101,
+        "narHash": "sha256-MPeGvnJ7waaIF5HIyVGxcZo2IX/zC5Cv8NTtlZiLTGw=",
         "owner": "sashee",
         "repo": "pw-mgr",
-        "rev": "d0981c4000f9abd6eb909079cf7236e86cd82c92",
+        "rev": "65185cdb6d3fa1ff4db8ee6c906d97c43b8d9842",
         "type": "github"
       },
       "original": {
