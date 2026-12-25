@@ -31,8 +31,7 @@ let
     substituteInPlace $out/share/applications/vlc.desktop \
       --replace-fail "Exec=${pkgs.vlc}/bin/vlc" "Exec=${nixUtils}/bin/vlc"
     substituteInPlace $out/share/applications/org.flameshot.Flameshot.desktop \
-      --replace-fail "Exec=${pkgs.flameshot}/bin/flameshot" "Exec=${nixUtils}/bin/flameshot" \
-      --replace-fail "Exec=flameshot" "Exec=${nixUtils}/bin/flameshot"
+      --replace-fail "Exec=${pkgs.flameshot}/bin/flameshot" "Exec=${nixUtils}/bin/flameshot"
   '';
 in
 {
