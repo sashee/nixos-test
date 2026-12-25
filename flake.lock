@@ -28,11 +28,11 @@
       },
       "locked": {
         "dir": "nix-utils",
-        "lastModified": 1797924644,
-        "narHash": "sha256-WXPMLiSmn6hcj/NhCKZPLmBzCfwfYQ4unD6Csp+W46c=",
+        "lastModified": 1798219524,
+        "narHash": "sha256-uGi4XK2LkS6VNi7L7Xy/qY9Xm3OHFv3VSSIb8ybSB+Y=",
         "owner": "sashee",
         "repo": "dotfiles",
-        "rev": "2f7b7ae92dbc9f4c90da68e5ecbff9be209ce1a8",
+        "rev": "8d64192ddf3f300a1c98b66a5bf78f3cef9f8967",
         "type": "github"
       },
       "original": {
