@@ -2,7 +2,7 @@
   description = "Small graphical NixOS VM for QEMU";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
     # Only for the Pi's vendor kernel (rpiVendorKernelPkgs below): its kernel overlays, applied
     # to this flake's nixpkgs. Nothing else of it reaches a system, and its own nixpkgs is not
