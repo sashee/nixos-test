@@ -66,6 +66,12 @@ nixpkgs.lib.nixos.runTest {
     machine.wait_until_succeeds("pgrep -u ${user} plasmashell")
     machine.wait_until_succeeds("pgrep -u ${user} kwin_wayland")
     uid = machine.succeed("id -u ${user}").strip()
+    # The socket name is the compositor's choice (Plasma 6.8 opens wayland-1, earlier releases
+    # wayland-0), so take it from the session's own environment rather than hardcoding it.
+    # Retried: Plasma imports WAYLAND_DISPLAY into the user manager during startup.
+    wayland_display = machine.wait_until_succeeds(
+        "systemctl --user -M ${user}@ show-environment | grep '^WAYLAND_DISPLAY=' | cut -d= -f2-"
+    ).strip()
     machine.screenshot("plasma-desktop")
 
     machine.succeed("rm -f /tmp/test-http-ready /tmp/request-firefox /tmp/request-lo-real /tmp/request-lo-wrapped /tmp/request-lo-desktop")
@@ -89,7 +95,7 @@ nixpkgs.lib.nixos.runTest {
 
     machine.succeed("pkill -u ${user} -f libreoffice || true")
     machine.succeed("rm -f /tmp/lo-desktop.log")
-    machine.succeed(f"su - ${user} -c '(${pkgs.coreutils}/bin/env XDG_RUNTIME_DIR=/run/user/{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus XDG_DATA_DIRS=/run/current-system/sw/share WAYLAND_DISPLAY=wayland-0 ${pkgs.coreutils}/bin/timeout 45 ${pkgs.gtk3}/bin/gtk-launch writer http://127.0.0.1:8000/lo-desktop.html >/tmp/lo-desktop.log 2>&1 || true) &'")
+    machine.succeed(f"su - ${user} -c '(${pkgs.coreutils}/bin/env XDG_RUNTIME_DIR=/run/user/{uid} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus XDG_DATA_DIRS=/run/current-system/sw/share WAYLAND_DISPLAY={wayland_display} ${pkgs.coreutils}/bin/timeout 45 ${pkgs.gtk3}/bin/gtk-launch writer http://127.0.0.1:8000/lo-desktop.html >/tmp/lo-desktop.log 2>&1 || true) &'")
     # The launch reached LibreOffice with the URL, and from LibreOffice's network namespace the
     # test server refuses the connection (curl exit 7; nsenter failing because the pid is gone,
     # e.g. the first-start restart, retries instead of passing). rc is captured with `|| rc=$?`
