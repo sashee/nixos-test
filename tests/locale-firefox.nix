@@ -74,8 +74,16 @@ nixpkgs.lib.nixos.runTest {
         node.wait_until_succeeds("pgrep -u ${user} plasmashell")
         node.wait_until_succeeds("pgrep -u ${user} kwin_wayland")
 
-    def firefox_gui_command(uid):
-        return f"env XDG_RUNTIME_DIR=/run/user/{uid} WAYLAND_DISPLAY=wayland-0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus MOZ_ENABLE_WAYLAND=1 firefox http://127.0.0.1:8000/firefox.html >/tmp/firefox-gui.log 2>&1 &"
+    # The socket name is the compositor's choice (Plasma 6.8 opens wayland-1, earlier releases
+    # wayland-0), so take it from the session's own environment rather than hardcoding it.
+    # Retried: Plasma imports WAYLAND_DISPLAY into the user manager during startup.
+    def session_wayland_display(node):
+        return node.wait_until_succeeds(
+            "systemctl --user -M ${user}@ show-environment | grep '^WAYLAND_DISPLAY=' | cut -d= -f2-"
+        ).strip()
+
+    def firefox_gui_command(uid, wayland_display):
+        return f"env XDG_RUNTIME_DIR=/run/user/{uid} WAYLAND_DISPLAY={wayland_display} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus MOZ_ENABLE_WAYLAND=1 firefox http://127.0.0.1:8000/firefox.html >/tmp/firefox-gui.log 2>&1 &"
 
     def assert_locale(node, system_locale, firefox_locale, expected_langpack):
         node.succeed(f"grep -Fx 'LANG={system_locale}' /etc/locale.conf")
@@ -100,7 +108,7 @@ nixpkgs.lib.nixos.runTest {
 
     def open_firefox_and_screenshot(node, name):
         uid = node.succeed("id -u ${user}").strip()
-        node.succeed(f"su - ${user} -c '{firefox_gui_command(uid)}'")
+        node.succeed(f"su - ${user} -c '{firefox_gui_command(uid, session_wayland_display(node))}'")
         node.wait_until_succeeds("test -e /tmp/request-firefox")
         node.wait_until_succeeds("pgrep -u ${user} firefox")
         node.succeed("sleep 5")
