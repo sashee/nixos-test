@@ -140,15 +140,15 @@ in
   # from-source kernel) and steady write wear on the SD, for logs nobody reads past the last
   # few boots.
   #
-  # No typed nixpkgs option exists for this: the journald module writes Storage/RateLimit*/Audit
-  # from options and appends `extraConfig` verbatim, so the raw key is the documented route.
+  # `settings.Journal` is a freeform [Journal] section of journald.conf (it replaced `extraConfig`
+  # in 26.11), so any journald.conf key goes here as-is.
   # SystemMaxUse bounds archived + active journal files together; journald enforces it when it
   # rotates, so a switch does not shrink an over-cap journal on the spot --
   # `journalctl --vacuum-size=256M` does that immediately.
   #
   # Deliberately left alone: SystemKeepFree (default 15% of the fs), which is the other half of
   # the bound and only ever more conservative than a 256M cap here.
-  services.journald.extraConfig = "SystemMaxUse=256M";
+  services.journald.settings.Journal.SystemMaxUse = "256M";
 
   # Spec: bluetooth enabled (spec/rpi-features.md, System). Set here rather than in a shared
   # module because the two hosts disagree -- modules/laptop-base.nix enables it for laptops and
