@@ -107,8 +107,14 @@ MON
     sleep 300
   '';
 
-  # bluetoothctl only has to drive the scan and exit zero; the advertisements come from btmon.
+  # bluetoothctl only has to drive the scan and exit zero; the advertisements come from btmon. It
+  # still holds the window open for `--timeout`, as the real one does: the producer kills btmon the
+  # moment this returns, and returning at once could kill the fake btmon before its `cat` had
+  # written anything -- an empty capture, so a ble_scan with no ble_device rows behind it.
   fakeBluetoothctl = pkgs.writeShellScriptBin "bluetoothctl" ''
+    if [[ "$1" == "--timeout" ]]; then
+      ${pkgs.coreutils}/bin/sleep "$2"
+    fi
     exit 0
   '';
 
