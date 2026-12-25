@@ -68,7 +68,28 @@
     let
       system = "x86_64-linux";
       stateVersion = nixpkgs.lib.trivial.release;
-      pkgs = nixpkgs.legacyPackages.${system};
+      # 26.11's test driver fails a test with "Shell did not start in time" when a guest's
+      # backdoor shell is not up within 10 x 30s (26.05 waited for as long as it took). On the
+      # KVM-less aarch64 runner a six-node TCG boot does not make that: time-correction's
+      # `dohgood` missed it on both attempts (2026-12-25) while single-node boots there took
+      # 115-156s. The wait is hardcoded and `pythonTestDriverPackage` is readOnly, so the
+      # override goes on the package it defaults to, hostPkgs.nixos-test-driver -- which every
+      # test here reaches through `hostPkgs = pkgs`, and the upstream checks through
+      # `lib.checksFor pkgs`. A boot that is really hung is still bounded by globalTimeout.
+      #
+      # Applied where pkgs and pkgsRpi are defined rather than on a separate test-only set, so an
+      # eval still holds one nixpkgs instance per system. Nothing a host runs depends on the
+      # driver, so no system's toplevel changes. --replace-fail turns an upstream rewrite of the
+      # loop into a build failure here instead of a patch that silently stopped applying.
+      withLongerBootWait = pkgs: pkgs.extend (final: prev: {
+        nixos-test-driver = prev.nixos-test-driver.overrideAttrs (old: {
+          postPatch = (old.postPatch or "") + ''
+            substituteInPlace test_driver/machine/__init__.py \
+              --replace-fail 'for _ in range(10):' 'for _ in range(20):'
+          '';
+        });
+      });
+      pkgs = withLongerBootWait nixpkgs.legacyPackages.${system};
       unstable = import nixpkgs-unstable {
         inherit system;
         config.allowUnfree = true;
@@ -593,7 +614,7 @@
       # aarch64 Raspberry Pi 5 check: exercise the doh module on the exact kernel
       # and nixpkgs the Pi runs, in an aarch64 VM (KVM-accelerated on the Pi itself,
       # slow TCG on the KVM-less aarch64 CI runner).
-      pkgsRpi = nixpkgs.legacyPackages.aarch64-linux;
+      pkgsRpi = withLongerBootWait nixpkgs.legacyPackages.aarch64-linux;
       # The machine's own hardware.nix supplies the radio addresses and the build fails
       # without them, so the evaluations CI runs get locally administered placeholders.
       rpi5PlaceholderHardware = {
