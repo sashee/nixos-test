@@ -296,7 +296,12 @@
             Type = "oneshot";
             RemainAfterExit = true;
           };
+          # First boot only. The blob lives on the persistent disk, as the Pi's does on its SD card,
+          # so a later boot keeps whatever is there -- including a key lib/test-mp-auth.nix issued
+          # and swapped in. Rewriting it every boot put the placeholder back under a test that
+          # reboots (tests/thingspeak.nix), whose collector then had every batch refused.
           script = ''
+            [ -e /etc/credentials/mp-collector/mp-api-key ] && exit 0
             install -d -m 0700 /etc/credentials/mp-collector
             printf '%s' 'mpk_dededededededede.abababababababababababababababababababababababababababababababab' \
               | ${pkgs.systemd}/bin/systemd-creds encrypt --name=mp-api-key - \
