@@ -113,6 +113,19 @@ nixpkgs.lib.nixos.runTest {
                 f"/proc/pressure/{resource}"
             )
 
+    with subtest("taint bit E is not set"):
+        # spec/features/system/system.md: the modules are signed (kmodigest) and the kernel
+        # has their certificates (modules/kernel-module-certificates.nix). The first module that
+        # fails to verify sets E. This node boots the generation's $out/kernel directly; that
+        # systemd-boot installs the same image is tests/kernel-module-signatures.nix.
+        assert machine.succeed("cut -d' ' -f1 /proc/modules").split(), "no modules loaded"
+        failures = machine.succeed(
+            "journalctl -k -b --no-pager --grep 'module verification failed' --output cat || true"
+        ).strip()
+        assert not failures, f"module signatures did not verify: {failures}"
+        tainted = int(machine.succeed("cat /proc/sys/kernel/tainted"))
+        assert tainted & (1 << 13) == 0, f"kernel tainted E (unsigned module): tainted={tainted}"
+
     with subtest("BFQ is loaded at boot"):
         # Every disk lists the schedulers the kernel has registered, and bfq is a module, so
         # seeing it means it was loaded -- by boot.kernelModules, before anything could ask

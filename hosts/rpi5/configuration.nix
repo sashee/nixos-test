@@ -63,6 +63,8 @@ in
     ../../modules/media-store-tunnel.nix
     ../../modules/thingspeak.nix
     ../../modules/required-kernel-modules.nix
+    # Spec: taint bit E is not set (spec/features/system/system.md).
+    ../../modules/kernel-module-certificates.nix
     # The U-Boot boot-state machine. Enabled by ./boot-hardware.nix (mkRpi5), whose card it
     # needs; imported here so test nodes run the same logic against a test disk.
     ../../modules/rpi-bootloader.nix

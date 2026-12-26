@@ -6,6 +6,8 @@
 * vm.dirty_background_bytes = 67108864
 * fstrim timer is enabled
 * PSI is active (/proc/pressure exists)
+* taint bit E is not set
+    * modules are signed using kmodigest and the kernel gets the signatures
 
 ### IO scheduler
 

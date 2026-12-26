@@ -1,6 +1,10 @@
 {
   # NetworkManager itself comes from wifi.nix (spec/features/wifi.md), imported next to this.
 
+  # Spec: taint bit E is not set (spec/features/system/system.md). The rpi5 imports the same
+  # module in hosts/rpi5/configuration.nix.
+  imports = [ ./kernel-module-certificates.nix ];
+
   # Read the CMOS RTC in the initrd. nixpkgs builds rtc_cmos as a module and it
   # is not in the default initrd, so it otherwise loads in stage-2: the clock
   # sits at systemd's build epoch through early boot and then jumps forward when

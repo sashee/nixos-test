@@ -1867,6 +1867,12 @@
         inherit nixpkgs pkgs stateVersion;
         machineModule = anyaFeherLaptopSystemModule;
       };
+      # Booted through UEFI and systemd-boot from a full disk image (the laptop closure, ~17 GiB),
+      # so it exercises the kernel the bootloader installs. See the file.
+      anyaFeherLaptopModuleSignaturesTest = import ./tests/kernel-module-signatures.nix {
+        inherit nixpkgs pkgs stateVersion;
+        machineModule = anyaFeherLaptopSystemModule;
+      };
       # Spec: "do not reboot automatically, takes effect on next manual reboot" --
       # same mocked kernel-changing upgrade as the rpi's reboot test, opposite assertion.
       anyaFeherLaptopAutoUpgradeNoRebootTest = import ./tests/auto-upgrade-reboot.nix {
@@ -1983,6 +1989,7 @@
         anya-feher-laptop-nm-captive-portal-ipv6 = anyaFeherLaptopNmCaptivePortalIpv6Test;
         anya-feher-laptop-restic = anyaFeherLaptopResticTest;
         anya-feher-laptop-boot-clock = anyaFeherLaptopBootClockTest;
+        anya-feher-laptop-module-signatures = anyaFeherLaptopModuleSignaturesTest;
         anya-feher-laptop-time-correction = anyaFeherLaptopTimeCorrectionTest;
         anya-feher-laptop-nts-sync = anyaFeherLaptopNtsSyncTest;
         anya-feher-laptop-plasma-firefox = anyaFeherLaptopPlasmaFirefoxTest;
