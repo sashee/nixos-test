@@ -796,7 +796,7 @@ fn generation_record(profiles_dir: &Path) -> Record {
 /// * `hung_task_detect_count` goes up by one on every scan for as long as a task stays stuck, so
 ///   it is a rate, not a count of incidents.
 /// * `tainted` is a bitmask whose healthy value is not 0 wherever out-of-tree or staging modules
-///   load (5121 on the Pi: zfs sets P and O, gpib sets C). An alert masks the bits it cares about.
+///   load (1024 on the Pi: the staging gpib driver sets C). An alert masks the bits it cares about.
 ///
 /// The `psi_*` totals are null when PSI is off -- compiled out, or built default-disabled and
 /// booted without `psi=1`, which is how the Pi's kernel ships.
