@@ -440,6 +440,21 @@ nixpkgs.lib.nixos.runTest {
         # which the rest of this subtest would otherwise race.
         machine.succeed("systemctl stop thingspeak.timer")
 
+        # The collector comes back delivering, on the key issued before the reboot. Asked of this
+        # boot's own records, because the report at the end cannot tell: the guest clock restarts
+        # at the same 10:00 (lib/test-rtc-base.nix), so its window is usually served by rows from
+        # before the reboot. Only when the two boots straddle midnight UTC does the day change and
+        # the window come up empty -- which is how a boot-time fixture overwriting the issued key
+        # surfaced once in CI (2026-12-26) and passed every other time.
+        boot_id = machine.succeed("cat /proc/sys/kernel/random/boot_id").strip()
+        produce()
+        retry(
+            lambda _: len(measurements(
+                f"type=system.cpu&attr.resource.attributes.boot_id={boot_id}&limit=1"
+            )) > 0,
+            timeout_seconds=120,
+        )
+
         # The reporter itself is held back, because the marker went with /run. This is precisely
         # where an RTC-less Pi sits between boot and chrony's first sync, and being quiet there
         # is the point -- created_at goes somewhere that cannot be corrected later.
