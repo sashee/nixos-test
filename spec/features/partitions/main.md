@@ -29,3 +29,17 @@
     * /sys/fs/btrfs/${uuid}/allocation/data/dynamic_reclaim = 1
     * /sys/fs/btrfs/${uuid}/allocation/data/periodic_reclaim = 1
 
+### Periodic scrubbing
+
+* runs 30 minutes after boot and every 24 hours after that
+* idle IO priority
+* stopping the service runs `btrfs scrub cancel /`
+
+* `btrfs scrub resume -B /`
+    * exit code == 0 => success
+    * exit code == 2 => continue
+    * any other code => error
+* status file: `/var/lib/btrfs/scrub.status.$(findmnt -no UUID /)`
+* timestamp: `stat -c %Y <status file>`
+* if timestamp is more than 7 days ago or status file does not exist
+    * `btrfs scrub start -B /`
