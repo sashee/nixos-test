@@ -838,6 +838,15 @@
         stateVersion = rpi5Base.config.system.stateVersion;
         machineModule = rpiSystemModule;
       };
+      # The Pi's kernel scrubbing with its 16K pages over 4K sectors (btrfs "subpage"), which
+      # no x86 run exercises.
+      btrfsScrubTestRpi = import ./tests/btrfs-scrub.nix {
+        inherit nixpkgs;
+        pkgs = pkgsRpi;
+        stateVersion = rpi5Base.config.system.stateVersion;
+        machineModule = rpiSystemModule;
+        globalTimeout = 3000;
+      };
       nixGcRetentionTestRpi = import ./tests/nix-gc-retention.nix {
         inherit nixpkgs;
         pkgs = pkgsRpi;
@@ -1150,6 +1159,7 @@
         system = systemTestRpi;
         nix-gc-retention = nixGcRetentionTestRpi;
         nix-build-dir-cleanup = nixBuildDirCleanupTestRpi;
+        btrfs-scrub = btrfsScrubTestRpi;
         monitoring = monitoringTestRpi;
         connectivity-fallback = connectivityFallbackTestRpi;
         wifi = wifiTestRpi;
@@ -1431,6 +1441,9 @@
         rpi5-x86-nix-build-dir-cleanup = rpi5X86Test ./tests/nix-build-dir-cleanup.nix {
           machineModule = rpi5X86SystemModule;
         };
+        rpi5-x86-btrfs-scrub = rpi5X86Test ./tests/btrfs-scrub.nix {
+          machineModule = rpi5X86SystemModule;
+        };
         rpi5-x86-system = rpi5X86Test ./tests/system.nix {
           machineModule = rpi5X86SystemModule;
           dirtyBytes = 67108864;             # 64 MiB
@@ -1644,11 +1657,13 @@
       # Stand-in for the machine-unique parts that live on the device, so the deployable laptop
       # system can be evaluated here at all. Shared by anyaFeherLaptopEval and
       # timeSyncDeployedTest, which both need the host config forced but neither of which may
-      # depend on the device's real hardware-configuration.nix.
+      # depend on the device's real hardware-configuration.nix. btrfs like the real root
+      # (spec/features/partitions/main.md), so what hangs off that -- the periodic scrub -- is
+      # evaluated too.
       laptopStubHw = {
         fileSystems."/" = {
           device = "/dev/disk/by-label/nixos";
-          fsType = "ext4";
+          fsType = "btrfs";
         };
       };
       # Eval-only smoke check: force full evaluation (assertions included) of
@@ -1846,6 +1861,10 @@
         inherit nixpkgs pkgs stateVersion;
         machineModule = anyaFeherLaptopSystemModule;
       };
+      anyaFeherLaptopBtrfsScrubTest = import ./tests/btrfs-scrub.nix {
+        inherit nixpkgs pkgs stateVersion;
+        machineModule = anyaFeherLaptopSystemModule;
+      };
       anyaFeherLaptopNixGcRetentionTest = import ./tests/nix-gc-retention.nix {
         inherit nixpkgs pkgs stateVersion;
         machineModule = anyaFeherLaptopSystemModule;
@@ -1985,6 +2004,7 @@
         anya-feher-laptop-nix-settings = anyaFeherLaptopNixSettingsTest;
         anya-feher-laptop-nix-gc-retention = anyaFeherLaptopNixGcRetentionTest;
         anya-feher-laptop-nix-build-dir-cleanup = anyaFeherLaptopNixBuildDirCleanupTest;
+        anya-feher-laptop-btrfs-scrub = anyaFeherLaptopBtrfsScrubTest;
         anya-feher-laptop-nm-captive-portal = anyaFeherLaptopNmCaptivePortalTest;
         anya-feher-laptop-nm-captive-portal-ipv6 = anyaFeherLaptopNmCaptivePortalIpv6Test;
         anya-feher-laptop-restic = anyaFeherLaptopResticTest;

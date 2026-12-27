@@ -11,6 +11,7 @@
 #   * hosts/rpi5/boot-hardware.nix: the root filesystem, the kernel command line, the U-Boot
 #     environment device and the FAT staying unmounted. Only mkRpi5 composes that file; every
 #     test node boots QEMU's disk and its own command line.
+#   * THE PERIODIC SCRUB. It is on because that root is btrfs, so on the deployed system only.
 #
 # Reads the rendered units where the claim is about what systemd was told, the options where
 # the option is the artefact. Fails with `throw` during evaluation.
@@ -82,7 +83,17 @@ let
     ++ lib.optional (cfg.common.autoUpgrade.bootTarget != "/boot/normal")
       "the update process does not use /boot/normal as the boot target";
 
-  errors = timers ++ blessChecks ++ hardware;
+  # partitions/main.md, "Periodic scrubbing". On only because the root above is btrfs, which no
+  # rpi test node has unless it builds one (tests/btrfs-scrub.nix does, on x86).
+  scrub =
+    lib.optional (!cfg.common.btrfsScrub.enable) "the btrfs root is not scrubbed periodically"
+    # "runs 30 minutes after boot and every 24 hours after that"
+    ++ expectDirective "btrfs-scrub.timer" "OnBootSec" [ "30min" ]
+    ++ expectDirective "btrfs-scrub.timer" "OnUnitActiveSec" [ "24h" ]
+    ++ lib.optional (!lib.elem "timers.target" cfg.systemd.timers.btrfs-scrub.wantedBy or [ ])
+      "btrfs-scrub.timer is not started (not wanted by timers.target)";
+
+  errors = timers ++ blessChecks ++ hardware ++ scrub;
 in
 if errors != [ ] then
   throw ''
@@ -92,5 +103,5 @@ if errors != [ ] then
   ''
 else
   pkgs.runCommand "rpi-boot-deployed-check" { } ''
-    echo "boot-state timers, bless checks and boot hardware verified on ${cfg.networking.hostName}" > $out
+    echo "boot-state timers, bless checks, boot hardware and scrub timer verified on ${cfg.networking.hostName}" > $out
   ''
