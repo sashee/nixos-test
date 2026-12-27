@@ -72,6 +72,9 @@ in
     # allowPing=false + ICMP echo-drop pre-table). The iroh tunnel is unaffected;
     # the setup-portal ports are opened at runtime, on the AP interface, only while setup mode runs.
     ../../modules/firewall.nix
+    # Periodic scrub of the btrfs root (spec/features/partitions/main.md). On because
+    # ./boot-hardware.nix makes / btrfs; test nodes on QEMU's ext4 root leave it off.
+    ../../modules/btrfs-scrub.nix
   ];
 
   # Daily boot-generation auto-upgrade: pulls the latest `common` from the host

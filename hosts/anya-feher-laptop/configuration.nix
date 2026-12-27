@@ -21,6 +21,9 @@ in
     # The LUKS devices themselves are in hardware-configuration.nix; this makes every one of
     # them pass discards through (spec: "all drives are opened with discard allowed").
     ../../modules/luks-allow-discards.nix
+    # Periodic scrub of the btrfs root (spec/features/partitions/main.md). On because the
+    # on-device hardware-configuration.nix makes / btrfs; test nodes on QEMU's ext4 root leave it off.
+    ../../modules/btrfs-scrub.nix
   ];
 
   # mkDefault like the rpi: VM tests set their own hostName/stateVersion.
