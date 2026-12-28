@@ -164,6 +164,9 @@ nixpkgs.lib.nixos.runTest {
     with subtest("the last scrub finished more than 7 days ago: a scrub starts"):
         finished_days_ago(8)
         before, previous = scrubs_started(), record()["t_start"]
+        # t_start counts whole seconds, and under KVM the scrub above ended well under a second
+        # ago: a pass started in the same second could not be told from it by its start.
+        machine.wait_until_succeeds(f"test $(date +%s) -gt {previous}", timeout=10)
         run()
         assert scrubs_started() == before + 1
         r = record()
