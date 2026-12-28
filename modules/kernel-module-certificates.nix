@@ -23,6 +23,12 @@
 # It builds from the kernel's dev output. A kernel bump produces that afresh, but anything else
 # that reruns this (a new extraModulePackages entry, a change to rebuild-image.nix) rebuilds the
 # whole kernel derivation once GC has taken dev.
+#
+# The kernel's out output is kept in the closure on purpose. The toplevel, boot.json and the
+# DTBs are still built from it (nixpkgs' `ln -s`, the default bootspec writer), but once both
+# links name the signed image nothing in the system refers to it. GC then deletes it, and the
+# next config change of any kind has to rebuild the kernel. On the Pi that is a full compile,
+# since its kernel is not in a binary cache (about 8 h; on 2026-12-28 it took one new timer).
 let
   file = config.system.boot.loader.kernelFile;
   signed = "${config.system.build.signedKernelImage}/${file}";
@@ -33,6 +39,8 @@ in
     target = file;
     inherit (config.system) modulesTree;
   };
+
+  system.extraDependencies = [ config.boot.kernelPackages.kernel ];
 
   # After nixpkgs' own `ln -s` of the unsigned image.
   system.systemBuilderCommands = lib.mkAfter ''
