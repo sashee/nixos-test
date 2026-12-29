@@ -6,7 +6,8 @@
 # host does: it never starts a unit by hand -- it warps the clock so the timers fire on
 # their own (monitoring every 30 min; restic/upgrade Persistent daily), then inspects reports.
 #
-# On top of the real config it layers three test-only things:
+# On top of the real config it layers four test-only things:
+#   - a btrfs root (lib/test-btrfs-root.nix), as the Pi has and the backup needs,
 #   - the real borgbase backup re-pointed at an in-VM REST server, so the restic check reports
 #     for real and the backup runs next to the real receiver, pw-mgr and media-store,
 #   - a mocked nixos-rebuild so the (real, enabled) auto-upgrade succeeds in a VM, and

@@ -415,7 +415,8 @@ starting:
 
 The backup paths have to be on btrfs, in one subvolume, with no other subvolume or mount
 inside (`/home` is usually a subvolume of its own); the backup fails otherwise, since those
-would be empty in the snapshot. Paths in several subvolumes need a backup each.
+would be empty in the snapshot. Paths in several subvolumes need a backup each. The
+subvolume's top directory has to be owned by root, or taking the snapshot is not permitted.
 
 Each backup expects a credential directory of systemd-creds-encrypted files, each
 encrypted with `--name=` set to its file name. The repository location is one of them,

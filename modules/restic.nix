@@ -230,7 +230,9 @@ let
         fail() { echo "$*" >&2; exit 1; }
 
         # Not findmnt --target: that goes by device number, which a bind mount does not change.
-        mounts=$(findmnt --noheadings --list --output TARGET)
+        # The host's mounts, not this unit's: ProtectSystem= mounts /root, /home and the state
+        # directory over themselves in here.
+        mounts=$(findmnt --task 1 --noheadings --list --output TARGET)
 
         subvolume=
         links=()
@@ -251,13 +253,18 @@ let
           [ "$top" = "''${subvolume:-$top}" ] || fail "the backup paths span multiple subvolumes: $path is in $top, the ones before it in $subvolume"
           subvolume=$top
 
-          # A subvolume or another file system further down is an empty directory in the snapshot,
-          # so it would be missing from the backup without a word. Both have a device number of
-          # their own. The files are in use, so some may go while this looks.
+          # A mount or a subvolume further down is an empty directory in the snapshot, so what is in
+          # it would be missing from the backup without a word. Mounts go by the list: one of a
+          # directory in the same subvolume has no device number of its own.
+          while IFS= read -r mount; do
+            [[ "$mount" != "''${real%/}"/?* ]] || fail "$mount, in $path, is a mount, so what is in it would be missing from the snapshot"
+          done <<< "$mounts"
+
+          # Subvolumes do have one. The files are in use, so some may go while this looks.
           device=$(stat -c %d -- "$real")
           other=$(find "$real" -ignore_readdir_race -xdev -type d -printf '%D %p\n' \
             | awk -v device="$device" '$1 != device && !found++ { sub(/^[^ ]* /, ""); print }')
-          [ -z "$other" ] || fail "the backup paths span multiple subvolumes: $other, in $path, is a subvolume or mount of its own"
+          [ -z "$other" ] || fail "the backup paths span multiple subvolumes: $other, in $path, is a subvolume of its own"
 
           links+=("$snapshot/''${real#"$subvolume"}")
         done
@@ -270,7 +277,9 @@ let
     };
 
   # What the units handling snapshots run with: root, as btrfs asks for CAP_SYS_ADMIN to delete a
-  # subvolume, with CAP_DAC_READ_SEARCH to look at the backup paths, whoever owns them.
+  # subvolume. That capability allows far more than btrfs, which is taken away again: mount and bpf
+  # by the system call filter, setns by RestrictNamespaces=. No ProtectProc=, which would hide PID 1
+  # and with it the host's mounts.
   snapshotServiceConfig = {
     Type = "oneshot";
     RemainAfterExit = true;
@@ -278,11 +287,28 @@ let
     # backup gets at its own paths in it through the mounts below.
     StateDirectory = snapshotDirectory;
     StateDirectoryMode = "0700";
-    CapabilityBoundingSet = [ "CAP_SYS_ADMIN" "CAP_DAC_READ_SEARCH" ];
+    CapabilityBoundingSet = [ "CAP_SYS_ADMIN" ];
+    SystemCallFilter = [ "@system-service" "~@privileged" "~@resources" ];
+    SystemCallArchitectures = "native";
     NoNewPrivileges = true;
     ProtectSystem = "strict";
     PrivateNetwork = true;
     RestrictAddressFamilies = "none";
+    RestrictNamespaces = true;
+    PrivateDevices = true;
+    PrivateIPC = true;
+    ProtectClock = true;
+    ProtectControlGroups = true;
+    ProtectHostname = true;
+    ProtectKernelLogs = true;
+    ProtectKernelModules = true;
+    ProtectKernelTunables = true;
+    LockPersonality = true;
+    MemoryDenyWriteExecute = true;
+    RestrictRealtime = true;
+    RestrictSUIDSGID = true;
+    KeyringMode = "private";
+    UMask = "0077";
   };
 
   cleanupService = {
@@ -311,6 +337,8 @@ let
       ConditionPathExists = credentialPaths backup;
     };
     serviceConfig = snapshotServiceConfig // {
+      # Also looks at the backup paths, whoever owns them.
+      CapabilityBoundingSet = [ "CAP_SYS_ADMIN" "CAP_DAC_READ_SEARCH" ];
       RuntimeDirectory = snapshotUnit name;
       RuntimeDirectoryMode = "0700";
       ExecStart = [
@@ -422,8 +450,8 @@ in
           example = [ "/home/sashee" ];
           description = ''
             Directories to back up. They are read from a btrfs snapshot taken as the backup starts,
-            so the services using them keep running. They have to be in one btrfs subvolume, with no
-            other subvolume or mount inside: the backup fails otherwise.
+            so the services using them keep running. They have to be in one btrfs subvolume, owned by
+            root, with no other subvolume or mount inside: the backup fails otherwise.
           '';
         };
 

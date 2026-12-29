@@ -198,7 +198,9 @@ nixpkgs.lib.nixos.runTest {
     common.restic.backups.sandbox = resticLib.rest {
       credentialDirectory = "/etc/credentials/restic/sandbox";
       # The second path is world-readable: only Landlock can keep the repository phase out of it.
-      paths = [ "/var/lib/sandbox-private" "/var/lib/sandbox-inside" ];
+      # The third is in /root, which ProtectSystem= turns into a mount inside the snapshot unit: not
+      # one of the host's, so no reason to refuse it.
+      paths = [ "/var/lib/sandbox-private" "/var/lib/sandbox-inside" "/root/sandbox-inside" ];
       timerConfig = null;
     };
     # After upstream's pre-start (repository init, the --files-from list), right before the backup.
@@ -381,13 +383,8 @@ nixpkgs.lib.nixos.runTest {
     backend.succeed("garage bucket allow --read --write restic-s3 --key restic-s3")
 
     # The store paths of a unit's ExecStart commands, in order.
-    def exec_paths(unit, prop="ExecStart"):
-        return re.findall(r"path=(\S+) ;", client.succeed(f"systemctl show {unit} -p {prop} --value"))
-
-    def only_index(cmds, needle):
-        matches = [i for i, cmd in enumerate(cmds) if needle in cmd]
-        assert len(matches) == 1, f"expected exactly one {needle!r} in {cmds}"
-        return matches[0]
+    def exec_paths(unit):
+        return re.findall(r"path=(\S+) ;", client.succeed(f"systemctl show {unit} -p ExecStart --value"))
 
     # Each backup is one unit, run as a dynamic user holding only CAP_DAC_READ_SEARCH. What restic
     # may touch is decided per run by the Landlock sandbox the wrapper starts it in; the only mounts
@@ -405,7 +402,7 @@ nixpkgs.lib.nixos.runTest {
     client.succeed(f"systemctl cat {unit} | grep -F 'backup --group-by='")
     # Every restic run goes through the sandbox; only the backup itself in the backup phase.
     wrapper = next(p for p in exec_paths(unit) if p.endswith("/bin/restic-append-ignored"))
-    # unlock is a pre-start step of its own (ordered below), not part of the backup command.
+    # unlock is a pre-start step of its own, not part of the backup command.
     client.fail(f"grep -F 'restic unlock' {wrapper}")
     client.succeed(f"grep -E '^ *exec .*restic-append-ignored-sandbox backup ${pkgs.restic}/bin/restic \"[$]@\"$' {wrapper}")
     client.succeed(f"grep -E '^ *exec .*restic-append-ignored-sandbox repository ${pkgs.restic}/bin/restic \"[$]@\"$' {wrapper}")
@@ -457,6 +454,13 @@ nixpkgs.lib.nixos.runTest {
     assert unit_list("restic-snapshots-cleanup.service", "ActiveState") == ["active"]
     for unit in ["restic-snapshot-held.service", "restic-snapshots-cleanup.service"]:
         client.succeed(f"systemctl cat {unit} | grep -Fx 'X-RestartIfChanged=false'")
+        assert unit_list(unit, "PrivateNetwork") == ["yes"]
+        # What CAP_SYS_ADMIN would otherwise allow.
+        allowed = unit_list(unit, "SystemCallFilter")
+        assert "ioctl" in allowed and not {"mount", "bpf"} & set(allowed), (unit, allowed)
+        client.succeed(f"systemctl cat {unit} | grep -Fx 'RestrictNamespaces=true'")
+    assert unit_list("restic-snapshots-cleanup.service", "CapabilityBoundingSet") == ["cap_sys_admin"]
+    assert sorted(unit_list("restic-snapshot-held.service", "CapabilityBoundingSet")) == ["cap_dac_read_search", "cap_sys_admin"]
 
     client.succeed("systemctl start restic-backups-append-ignored.service || true")
     client.fail("systemctl is-failed --quiet restic-backups-append-ignored.service")
@@ -647,10 +651,15 @@ nixpkgs.lib.nixos.runTest {
     client.succeed("btrfs subvolume delete /home/backup-user/held/nested")
 
     client.succeed("mkdir /home/backup-user/held/mounted && mount -t tmpfs none /home/backup-user/held/mounted")
-    refused("held", "the backup paths span multiple subvolumes: /home/backup-user/held/mounted, in /home/backup-user/held")
+    refused("held", "/home/backup-user/held/mounted, in /home/backup-user/held, is a mount")
     client.succeed("umount /home/backup-user/held/mounted")
 
-    client.succeed("mkdir -p /home/backup-user/elsewhere && mount --bind /home/backup-user/elsewhere /home/backup-user/held")
+    # From the same subvolume, so nothing but the list of mounts tells.
+    client.succeed("mkdir -p /home/backup-user/elsewhere && mount --bind /home/backup-user/elsewhere /home/backup-user/held/mounted")
+    refused("held", "/home/backup-user/held/mounted, in /home/backup-user/held, is a mount")
+    client.succeed("umount /home/backup-user/held/mounted")
+
+    client.succeed("mount --bind /home/backup-user/elsewhere /home/backup-user/held")
     refused("held", "/home/backup-user/held is in /home/backup-user/held, a bind mount")
     client.succeed("umount /home/backup-user/held")
 
@@ -692,7 +701,7 @@ nixpkgs.lib.nixos.runTest {
     write_rest_credentials("sandbox")
     client.succeed("install -d -m 0700 -o backup-user -g users /var/lib/sandbox-private && install -m 0600 -o root -g root /dev/null /var/lib/sandbox-private/root-only")
     client.succeed("install -d -m 0755 /var/lib/sandbox-outside && echo visible > /var/lib/sandbox-outside/world-readable && chmod 0644 /var/lib/sandbox-outside/world-readable")
-    client.succeed("echo secret > /root/sandbox-outside")
+    client.succeed("echo secret > /root/sandbox-outside; mkdir /root/sandbox-inside; echo inside > /root/sandbox-inside/file")
     client.succeed("install -d -m 0755 /var/lib/sandbox-inside && echo inside > /var/lib/sandbox-inside/world-readable && chmod 0644 /var/lib/sandbox-inside/world-readable")
     rc, _ = client.execute("systemctl start restic-backups-sandbox.service")
     probe_log = client.succeed("journalctl -b --no-pager -o cat -u restic-backups-sandbox.service | grep -F 'sandbox probe' || true")
@@ -701,7 +710,8 @@ nixpkgs.lib.nixos.runTest {
         assert f"sandbox probe ({phase}): ok" in probe_log, probe_log
     # The root-only file was read: it is in the snapshot.
     sandbox_env = f"RESTIC_REST_USERNAME=test-user RESTIC_REST_PASSWORD=backend-secret RESTIC_PASSWORD_FILE=/tmp/plain-repo-pw RESTIC_REPOSITORY={REPOS['sandbox']}"
-    client.succeed(f"{sandbox_env} ${pkgs.restic}/bin/restic ls latest | grep -Fx /var/lib/sandbox-private/root-only")
+    for path in ["/var/lib/sandbox-private/root-only", "/root/sandbox-inside/file"]:
+        client.succeed(f"{sandbox_env} ${pkgs.restic}/bin/restic ls latest | grep -Fx {path}")
 
     # --- TLS through the system CA store, test CA included ---
     backend.wait_for_open_port(8003)
