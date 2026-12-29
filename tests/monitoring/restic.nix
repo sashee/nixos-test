@@ -11,6 +11,7 @@ let
   clientModule = name: healthPath: restUrl: backendPassword: { ... }: {
     imports = [
       commonDesktopModule
+      ../../lib/test-btrfs-root.nix
     ];
 
     networking.hostName = name;

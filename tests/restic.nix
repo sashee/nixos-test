@@ -16,58 +16,10 @@ let
     "host,kvmclock=off"
   ];
 
-  # Stand-in for a service whose on-disk state is only consistent while it is down (the
-  # real case being the monitoring platform's WAL-mode SQLite DB). It records its own state
-  # into the directory that gets backed up, so the snapshot content proves whether it was
-  # running while restic read the files. StartLimitIntervalSec=0: the test stops and starts
-  # these back to back, which otherwise trips start-limit-hit. Its start fails while
-  # /run/quiesce-fail-<unit> exists.
-  quiescedService = unit:
-    let
-      record = state: ''
-        install -d -m 0755 -o backup-user -g users /home/backup-user/quiesce
-        printf '%s\n' '${state}' > /home/backup-user/quiesce/${unit}
-        chown backup-user:users /home/backup-user/quiesce/${unit}
-      '';
-    in
-    {
-      wantedBy = [ "multi-user.target" ];
-      unitConfig.StartLimitIntervalSec = 0;
-      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
-      script = ''
-        if [ -e /run/quiesce-fail-${unit} ]; then exit 1; fi
-        ${record "running"}
-      '';
-      postStop = record "stopped";
-    };
-
-  # A quiesced service that can be held mid-start while /run/quiesce-hold exists, the way the
-  # monitoring platform is held in `activating` by a schema migration before READY=1, and mid-stop
-  # while /run/quiesce-stop-hold exists. It appends rather than overwrites, so a snapshot shows
-  # whether the start or restart it was caught in ran to the end before the backup stopped it,
-  # rather than being cut short or not stopped at all.
-  startingService = unit:
-    let
-      log = state: ''
-        install -d -m 0755 -o backup-user -g users /home/backup-user/quiesce
-        printf '%s\n' '${state}' >> /home/backup-user/quiesce/${unit}
-        chown backup-user:users /home/backup-user/quiesce/${unit}
-      '';
-    in
-    {
-      wantedBy = [ "multi-user.target" ];
-      unitConfig.StartLimitIntervalSec = 0;
-      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
-      script = ''
-        ${log "starting"}
-        while [ -e /run/quiesce-hold ]; do sleep 0.2; done
-        ${log "running"}
-      '';
-      postStop = ''
-        ${log "stopped"}
-        while [ -e /run/quiesce-stop-hold ]; do sleep 0.2; done
-      '';
-    };
+  # Keeps a unit waiting, before its own work, for as long as the file exists.
+  holdWhile = file: pkgs.writeShellScript "hold-while" ''
+    while [ -e ${file} ]; do ${pkgs.coreutils}/bin/sleep 0.2; done
+  '';
 
   # An HTTPS REST backend signed by a test CA that the client trusts only through the system CA
   # store (security.pki.certificateFiles) -- the bundle the unit's SSL_CERT_FILE points at.
@@ -88,7 +40,7 @@ let
     # Never into /dev/null: it is outside the sandbox, so the redirect would fail before the
     # command ran, and pass for a denial.
     quiet() { "$@" > /tmp/sandbox-probe-out 2>&1; }
-    for path in /etc/shadow /var/lib/systemd/credential.secret /etc/credentials/restic/sandbox/repository /root/sandbox-outside /var/lib/sandbox-outside/world-readable /proc/self/status; do
+    for path in /etc/shadow /var/lib/systemd/credential.secret /etc/credentials/restic/sandbox/repository /root/sandbox-outside /var/lib/sandbox-outside/world-readable /var/lib/restic-snapshots/sandbox/var/lib/sandbox-outside/world-readable /proc/self/status; do
       if quiet cat "$path"; then fail "$path is readable"; fi
     done
     if quiet ls /; then fail "/ can be listed"; fi
@@ -102,9 +54,9 @@ let
     # capability that does not need /proc.
     ${if phase == "backup" then ''
       quiet setpriv --inh-caps=+dac_read_search true || fail "does not hold CAP_DAC_READ_SEARCH"
-      quiet cat /home/backup-user/sandbox/root-only || fail "cannot read a root-only file in its backup path"
+      quiet cat /var/lib/sandbox-private/root-only || fail "cannot read a root-only file in its backup path"
       quiet cat "$RUNTIME_DIRECTORY/includes" || fail "cannot read its --files-from list"
-      if quiet touch /home/backup-user/sandbox/sandbox-probe; then fail "its backup path is writable"; fi
+      if quiet touch /var/lib/sandbox-private/sandbox-probe; then fail "its backup path is writable"; fi
     '' else ''
       if quiet setpriv --inh-caps=+dac_read_search true; then fail "holds CAP_DAC_READ_SEARCH"; fi
       if quiet cat /var/lib/sandbox-inside/world-readable; then fail "the backup paths are readable"; fi
@@ -118,7 +70,7 @@ nixpkgs.lib.nixos.runTest {
   skipTypeCheck = true;
 
   nodes.client = { config, ... }: {
-    imports = [ commonDesktopModule ];
+    imports = [ commonDesktopModule ../lib/test-btrfs-root.nix ];
 
     networking.hostName = "restic-client";
     security.pki.certificateFiles = [ tlsCert.caFile ];
@@ -157,25 +109,6 @@ nixpkgs.lib.nixos.runTest {
           /etc/credentials/restic/timer-rest/backend-password
         chown backup-user:users /home/backup-user/timer-rest/payload.txt
       '';
-    };
-
-    systemd.services.quiesced-one = quiescedService "quiesced-one";
-    systemd.services.quiesced-two = quiescedService "quiesced-two";
-    systemd.services.quiesced-starting = startingService "quiesced-starting";
-    # Crash-loops while /run/quiesce-fail-quiesced-crashing exists, "activating" between attempts.
-    systemd.services.quiesced-crashing = nixpkgs.lib.mkMerge [
-      (quiescedService "quiesced-crashing")
-      { serviceConfig = { Restart = "on-failure"; RestartSec = "2s"; }; }
-    ];
-    # Long-running, like pw-mgr and media-store (Type=simple, Restart=on-failure). Its cleanup after
-    # it exits waits while /run/quiesce-crash-hold exists: crashed, it is "deactivating" with no job
-    # queued for that long, on its way to an automatic restart.
-    systemd.services.quiesced-crashed = {
-      wantedBy = [ "multi-user.target" ];
-      unitConfig.StartLimitIntervalSec = 0;
-      serviceConfig = { Restart = "on-failure"; RestartSec = "2s"; };
-      script = "exec sleep infinity";
-      postStop = "while [ -e /run/quiesce-crash-hold ]; do sleep 0.2; done";
     };
 
     virtualisation.qemu.options = [
@@ -231,25 +164,27 @@ nixpkgs.lib.nixos.runTest {
       };
     };
 
-    common.restic.backups.quiesce = resticLib.rest {
-      credentialDirectory = "/etc/credentials/restic/quiesce";
-      paths = [ "/home/backup-user/quiesce" ];
-      stopServices = [ "quiesced-one.service" "quiesced-two.service" "quiesced-starting.service" "quiesced-crashing.service" "quiesced-crashed.service" ];
+    # Held between taking its snapshot and reading it while /run/backup-hold exists. The paths are
+    # in /home, a subvolume of its own; one has a space in it and one is a file.
+    common.restic.backups.held = resticLib.rest {
+      credentialDirectory = "/etc/credentials/restic/held";
+      paths = [ "/home/backup-user/held" "/home/backup-user/with space" "/home/backup-user/single-file.txt" ];
+      exclude = [ "/home/backup-user/held/excluded" ];
       prune.opts = [ "--keep-last 99" ];
       timerConfig = null;
     };
+    systemd.services.restic-backups-held.serviceConfig.ExecStartPre =
+      nixpkgs.lib.mkOrder 2000 [ (holdWhile "/run/backup-hold") ];
+    # The test starts these back to back, which otherwise trips start-limit-hit.
+    systemd.services.restic-snapshot-held.unitConfig.StartLimitIntervalSec = 0;
+    systemd.services.restic-backups-held.unitConfig.StartLimitIntervalSec = 0;
+    # On disk rather than in /run: it is there for the boot after a power cut.
+    systemd.services.restic-snapshots-cleanup.serviceConfig.ExecStartPre = holdWhile "/var/lib/cleanup-hold";
 
-    # The same files to a second repository, on the other server, sharing quiesced-two with the
-    # backup above. Named without the suffix, so it also shows "foo" and "foo.service" share one
-    # quiesce unit.
-    common.restic.backups.quiesce-shared = resticLib.rest {
-      credentialDirectory = "/etc/credentials/restic/quiesce-shared";
-      paths = [ "/home/backup-user/quiesce" ];
-      stopServices = [ "quiesced-two" ];
-      prune = {
-        ignoreErrors = true;
-        opts = [ "--keep-last 99" ];
-      };
+    # One path in /home's subvolume, one in the root's.
+    common.restic.backups.spanning = resticLib.rest {
+      credentialDirectory = "/etc/credentials/restic/spanning";
+      paths = [ "/home/backup-user/spanning" "/var/lib/spanning" ];
       timerConfig = null;
     };
 
@@ -263,7 +198,7 @@ nixpkgs.lib.nixos.runTest {
     common.restic.backups.sandbox = resticLib.rest {
       credentialDirectory = "/etc/credentials/restic/sandbox";
       # The second path is world-readable: only Landlock can keep the repository phase out of it.
-      paths = [ "/home/backup-user/sandbox" "/var/lib/sandbox-inside" ];
+      paths = [ "/var/lib/sandbox-private" "/var/lib/sandbox-inside" ];
       timerConfig = null;
     };
     # After upstream's pre-start (repository init, the --files-from list), right before the backup.
@@ -362,6 +297,7 @@ nixpkgs.lib.nixos.runTest {
   };
 
   testScript = ''
+    import json
     import re
 
     start_all()
@@ -387,8 +323,8 @@ nixpkgs.lib.nixos.runTest {
         "normal-strict": "rest:http://restic-backend:8002/normal-strict",
         "check-damaged": "rest:http://restic-backend:8002/check-damaged",
         "timer-rest": "rest:http://restic-backend:8002/timer-rest",
-        "quiesce": "rest:http://restic-backend:8002/quiesce",
-        "quiesce-shared": "rest:http://restic-backend:8001/quiesce-shared",
+        "held": "rest:http://restic-backend:8002/held",
+        "spanning": "rest:http://restic-backend:8002/spanning",
         "sandbox": "rest:http://restic-backend:8002/sandbox",
         "s3": "s3:http://restic-backend:3900/restic-s3",
     }
@@ -454,11 +390,14 @@ nixpkgs.lib.nixos.runTest {
         return matches[0]
 
     # Each backup is one unit, run as a dynamic user holding only CAP_DAC_READ_SEARCH. What restic
-    # may touch is decided per run by the Landlock sandbox the wrapper starts it in, not by mounts.
+    # may touch is decided per run by the Landlock sandbox the wrapper starts it in; the only mounts
+    # are the snapshot's files over the backup paths.
     unit = "restic-backups-append-ignored.service"
     for line in ["User=restic-append-ignored", "DynamicUser=true", "AmbientCapabilities=CAP_DAC_READ_SEARCH", "CapabilityBoundingSet=CAP_DAC_READ_SEARCH", "PrivateUsers=false", "ProtectSystem=strict", "ProtectHome=read-only", "X-RestartIfChanged=false"]:
         client.succeed(f"systemctl cat {unit} | grep -Fx '{line}'")
-    client.fail(f"systemctl cat {unit} | grep -E '^(RootDirectory|BindReadOnlyPaths|BindPaths|TemporaryFileSystem)='")
+    client.fail(f"systemctl cat {unit} | grep -E '^(RootDirectory|BindPaths|TemporaryFileSystem)='")
+    mounts = client.succeed(f"systemctl cat {unit} | grep '^BindReadOnlyPaths='").splitlines()
+    assert mounts == ['BindReadOnlyPaths="/run/restic-snapshot-append-ignored/0:/home/backup-user/append-ignored"'], mounts
     client.succeed(f"systemctl cat {unit} | grep -F 'RestrictAddressFamilies=' | grep -F 'AF_INET' | grep -F 'AF_INET6'")
     client.fail(f"systemctl cat {unit} | grep -F 'RestrictAddressFamilies=' | grep -F 'AF_UNIX'")
     client.succeed(f"systemctl cat {unit} | grep -F 'RESTIC_PASSWORD_FILE=$CREDENTIALS_DIRECTORY/repository-password'")
@@ -502,49 +441,27 @@ nixpkgs.lib.nixos.runTest {
     client.succeed("test -f /etc/credentials/restic/timer-rest/backend-password")
     client.succeed("test -f /home/backup-user/timer-rest/payload.txt")
 
-    # --- stopServices: unit shape and, above all, where the release sits in the sequence ---
-    # The backup holds its units down through restic-hold-<name>, which requires one shared
-    # restic-quiesce-<unit> per unit. "+" runs systemctl as root outside the sandbox, the only way
-    # to reach systemd from this unit.
-    client.succeed("systemctl cat restic-backups-quiesce.service | grep -E '^ExecStartPre=\\+.*/systemctl start restic-hold-quiesce[.]service$'")
-    client.succeed("systemctl cat restic-backups-quiesce.service | grep -E '^ExecStart=\\+.*/systemctl stop restic-hold-quiesce[.]service$'")
-    client.fail("systemctl cat restic-backups-quiesce.service | grep -F 'RestrictAddressFamilies=' | grep -F 'AF_UNIX'")
+    # --- the snapshot units: cleanup, then snapshot, then backup, each requiring the one before ---
     def unit_list(unit, prop):
         return client.succeed(f"systemctl show {unit} -p {prop} --value").split()
-    QUIESCED = ["quiesced-one", "quiesced-two", "quiesced-starting", "quiesced-crashing", "quiesced-crashed"]
-    quiesce_units = [f"restic-quiesce-{u}.service" for u in QUIESCED]
-    # BindsTo= releases the hold however the backup ends; not After= it, which would deadlock.
-    assert unit_list("restic-hold-quiesce.service", "BindsTo") == ["restic-backups-quiesce.service"]
-    assert "restic-backups-quiesce.service" not in unit_list("restic-hold-quiesce.service", "After")
-    held = [u for u in unit_list("restic-hold-quiesce.service", "Requires") if u.startswith("restic-quiesce-")]
-    assert sorted(held) == sorted(quiesce_units), held
-    for u in quiesce_units:
-        client.succeed(f"systemctl show {u} -p StopWhenUnneeded --value | grep -Fx yes")
-    # "quiesced-two" without the suffix shares quiesced-two.service's quiesce unit.
-    held = [u for u in unit_list("restic-hold-quiesce-shared.service", "Requires") if u.startswith("restic-quiesce-")]
-    assert held == ["restic-quiesce-quiesced-two.service"], held
-    # A backup without stopServices gets no hold at all.
-    client.fail("systemctl cat restic-backups-normal-strict.service | grep -F 'restic-hold-'")
-    client.fail("systemctl cat restic-hold-normal-strict.service")
-    # Each unit is started again by restic-restart-<unit>, which retries a failed start every 15
-    # minutes and is idle otherwise: no timer polls for work.
-    for u in QUIESCED:
-        assert unit_list(f"restic-restart-{u}.service", "Restart") == ["on-failure"]
-        assert unit_list(f"restic-restart-{u}.service", "RestartUSec") == ["15min"]
-        assert unit_list(f"restic-restart-{u}.service", "ActiveState") == ["inactive"]
-    client.fail("systemctl cat restic-recover-quiesced.timer")
 
-    # The release must come after the backup and before the check, so the units are not held down
-    # through it.
-    quiesce_cmds = client.succeed("systemctl show restic-backups-quiesce.service -p ExecStart --value").splitlines()
-    assert only_index(quiesce_cmds, "/bin/restic-quiesce backup") < only_index(quiesce_cmds, "stop restic-hold-quiesce.service") < only_index(quiesce_cmds, "-maintenance"), quiesce_cmds
-    # And the repository is opened, the backup's sandbox built and stale locks cleared before
-    # anything is stopped.
-    quiesce_pre = client.succeed("systemctl show restic-backups-quiesce.service -p ExecStartPre --value").splitlines()
-    assert only_index(quiesce_pre, "-pre-start") < only_index(quiesce_pre, "-sandbox backup") < only_index(quiesce_pre, "/bin/restic-quiesce unlock") < only_index(quiesce_pre, "start restic-hold-quiesce.service"), quiesce_pre
+    for unit, needs in [
+        ("restic-backups-held.service", "restic-snapshot-held.service"),
+        ("restic-snapshot-held.service", "restic-snapshots-cleanup.service"),
+    ]:
+        for prop in ["Requires", "After"]:
+            assert needs in unit_list(unit, prop), (unit, prop)
+    assert unit_list("restic-snapshot-held.service", "StopWhenUnneeded") == ["yes"]
+    # At boot and never again: a switch restarting either would delete a snapshot being read.
+    assert unit_list("restic-snapshots-cleanup.service", "WantedBy") == ["multi-user.target"]
+    assert unit_list("restic-snapshots-cleanup.service", "ActiveState") == ["active"]
+    for unit in ["restic-snapshot-held.service", "restic-snapshots-cleanup.service"]:
+        client.succeed(f"systemctl cat {unit} | grep -Fx 'X-RestartIfChanged=false'")
 
     client.succeed("systemctl start restic-backups-append-ignored.service || true")
     client.fail("systemctl is-failed --quiet restic-backups-append-ignored.service")
+    # Without credentials the backup is skipped, and no snapshot is taken for it.
+    assert unit_list("restic-snapshot-append-ignored.service", "ConditionResult") == ["no"]
 
     for name in ["append-ignored", "append-strict", "normal-strict", "check-damaged"]:
         write_rest_credentials(name)
@@ -618,287 +535,144 @@ nixpkgs.lib.nixos.runTest {
     client.succeed("systemctl start restic-backups-s3.service")
     assert service_result("s3") == "success"
 
-    # --- stopServices: the units are down for the backup phase and up again afterwards ---
-    def quiesce_state(unit):
-        return client.succeed(f"systemctl show restic-quiesce-{unit}.service -p ActiveState --value").strip()
+    # --- the backup reads a snapshot ---
+    SNAPSHOTS = "/var/lib/restic-snapshots"
+    PATHS = ["/home/backup-user/held", "/home/backup-user/with space", "/home/backup-user/single-file.txt"]
 
-    # The release is asynchronous: systemd stops a quiesce unit once nothing requires it, and that
-    # stop is what starts the unit again. Settled once none is still up or on its way down.
-    def released():
-        retry(lambda _: all(quiesce_state(u) in ("inactive", "failed") for u in QUIESCED), 120)
+    def snapshots():
+        # As btrfs has them too: a deleted one must not merely be out of sight.
+        listed = client.succeed("btrfs subvolume list / | grep -F var/lib/restic-snapshots/ || true").splitlines()
+        names = client.succeed(f"ls -A {SNAPSHOTS}").split()
+        assert len(listed) == len(names), (listed, names)
+        return sorted(names)
 
-    write_rest_credentials("quiesce")
-    client.succeed("systemctl start quiesced-one.service quiesced-two.service quiesced-crashed.service")
-    client.succeed("grep -F running /home/backup-user/quiesce/quiesced-one")
+    # systemd stops the snapshot unit, which deletes the snapshot, just after the backup has ended.
+    def snapshot_gone(name="held"):
+        client.wait_until_succeeds(f"systemctl show restic-snapshot-{name}.service -p ActiveState --value | grep -Eqx 'inactive|failed'")
+        assert snapshots() == [], snapshots()
 
-    client.succeed("systemctl start restic-backups-quiesce.service")
-    assert service_result("quiesce") == "success"
-    released()
-    client.succeed("systemctl is-active --quiet quiesced-one.service")
-    client.succeed("systemctl is-active --quiet quiesced-two.service")
-    # Nothing is left held: the hold went with the backup, the quiesce units with the hold.
-    assert unit_list("restic-hold-quiesce.service", "ActiveState") == ["inactive"]
-    assert [quiesce_state(u) for u in QUIESCED] == ["inactive"] * len(QUIESCED), [quiesce_state(u) for u in QUIESCED]
+    def backup_ended(name="held"):
+        # A failed oneshot ends in "failed", not "inactive".
+        client.wait_until_succeeds(f"systemctl show restic-backups-{name}.service -p ActiveState --value | grep -Eqx 'inactive|failed'", timeout=300)
+        return service_result(name)
 
-    # The snapshot is what proves it: both units wrote "stopped" before restic read the files.
-    client.succeed("mkdir -p /tmp/restic-quiesce-restore")
-    client.succeed(f"RESTIC_REST_USERNAME=test-user RESTIC_REST_PASSWORD=backend-secret RESTIC_PASSWORD_FILE=/tmp/plain-repo-pw RESTIC_REPOSITORY={REPOS['quiesce']} ${pkgs.restic}/bin/restic restore latest --target /tmp/restic-quiesce-restore")
-    client.succeed("grep -F stopped /tmp/restic-quiesce-restore/home/backup-user/quiesce/quiesced-one")
-    client.succeed("grep -F stopped /tmp/restic-quiesce-restore/home/backup-user/quiesce/quiesced-two")
+    # Starts the backup and leaves it waiting with its snapshot taken and restic yet to read it.
+    def start_held():
+        client.succeed("touch /run/backup-hold")
+        client.succeed("systemctl start --no-block restic-backups-held.service")
+        client.wait_until_succeeds("systemctl show restic-backups-held.service -p SubState --value | grep -Fqx start-pre")
+        assert snapshots() == ["held"], snapshots()
 
-    # An unreachable repository fails in upstream's pre-start (repository init), before anything is
-    # stopped: restic would otherwise retry it for ~15 minutes with the units down. The inactive-enter timestamp tells
-    # whether a unit went down at all, whatever state it is back in.
-    stamp = lambda unit: client.succeed(f"systemctl show {unit} -p InactiveEnterTimestampMonotonic --value").strip()
-    stopped_before = stamp("quiesced-one.service")
-    write_rest_credentials("quiesce", "wrong-backend-secret")
-    client.fail("systemctl start restic-backups-quiesce.service")
-    assert service_result("quiesce") == "exit-code"
-    assert stamp("quiesced-one.service") == stopped_before, "units were stopped although the repository was unreachable"
-    client.succeed("systemctl is-active --quiet quiesced-one.service")
-    write_rest_credentials("quiesce")
-    client.succeed("systemctl reset-failed restic-backups-quiesce.service")
+    def restored(name):
+        target = f"/tmp/restored-{name}"
+        client.succeed(f"rm -rf {target} && mkdir {target}")
+        client.succeed(f"{rest_env('held')} ${pkgs.restic}/bin/restic restore latest --target {target}")
+        return target
 
-    # A missing backup path fails the dry run of the backup's sandbox, before anything is stopped:
-    # there is no bind mount any more to fail the unit as it starts.
-    stopped_before = stamp("quiesced-one.service")
-    client.succeed("mv /home/backup-user/quiesce /home/backup-user/quiesce.away")
-    client.fail("systemctl start restic-backups-quiesce.service")
-    assert service_result("quiesce") == "exit-code"
-    client.succeed("journalctl -u restic-backups-quiesce.service -n 30 | grep -F 'could not open file for landlock: /home/backup-user/quiesce'")
-    assert stamp("quiesced-one.service") == stopped_before, "units were stopped for a backup path that does not exist"
-    client.succeed("mv /home/backup-user/quiesce.away /home/backup-user/quiesce")
-    client.succeed("systemctl reset-failed restic-backups-quiesce.service")
+    def rest_env(name):
+        return f"RESTIC_REST_USERNAME=test-user RESTIC_REST_PASSWORD=backend-secret RESTIC_PASSWORD_FILE=/tmp/plain-repo-pw RESTIC_REPOSITORY={REPOS[name]}"
 
-    # A backup that fails after the units were stopped still brings them back: BindsTo= releases
-    # its hold when it fails. The repository is broken after the pre-start opened it -- while the
-    # quiesce unit of quiesced-starting waits for that to finish starting -- so restic backup fails
-    # with the units already down. (An unreadable file would not do: CAP_DAC_READ_SEARCH reads it.)
-    stopped_before = stamp("quiesced-one.service")
-    client.succeed("touch /run/quiesce-hold")
-    client.succeed("systemctl restart --no-block quiesced-starting.service")
-    client.wait_until_succeeds("systemctl show quiesced-starting.service -p ActiveState --value | grep -Fqx activating")
-    client.succeed("systemctl start --no-block restic-backups-quiesce.service")
-    client.wait_until_succeeds("systemctl show restic-quiesce-quiesced-starting.service -p ActiveState --value | grep -Fqx activating")
-    backend.succeed("mkdir /var/lib/restic-normal/quiesce/keys.bak && mv /var/lib/restic-normal/quiesce/keys/* /var/lib/restic-normal/quiesce/keys.bak/")
-    client.succeed("rm /run/quiesce-hold")
-    # A failed oneshot ends in "failed", not "inactive".
-    client.wait_until_succeeds("systemctl show restic-backups-quiesce.service -p ActiveState --value | grep -Eqx 'inactive|failed'", timeout=300)
-    assert service_result("quiesce") == "exit-code", service_result("quiesce")
-    released()
-    assert stamp("quiesced-one.service") != stopped_before, "quiesced-one was never stopped"
-    for u in QUIESCED:
-        client.succeed(f"systemctl is-active --quiet {u}.service")
-    backend.succeed("mv /var/lib/restic-normal/quiesce/keys.bak/* /var/lib/restic-normal/quiesce/keys/ && rmdir /var/lib/restic-normal/quiesce/keys.bak")
-    client.succeed("systemctl reset-failed restic-backups-quiesce.service")
+    def write_held(content):
+        client.succeed(f"echo {content} | tee {' '.join(repr(p) for p in ['/home/backup-user/held/payload.txt', '/home/backup-user/with space/payload.txt', '/home/backup-user/single-file.txt'])}")
 
-    # A unit that was already stopped stays stopped.
-    client.succeed("systemctl stop quiesced-two.service")
-    client.succeed("systemctl start restic-backups-quiesce.service")
-    assert service_result("quiesce") == "success"
-    released()
-    client.succeed("systemctl is-active --quiet quiesced-one.service")
-    client.fail("systemctl is-active --quiet quiesced-two.service")
-    client.succeed("systemctl start quiesced-two.service")
+    write_rest_credentials("held")
+    client.succeed("mkdir -p '/home/backup-user/with space'")
+    write_held("before")
+    client.succeed("echo x > /home/backup-user/held/deleted-meanwhile; echo x > /home/backup-user/held/excluded")
 
-    # Runtime confirmation of the ExecStart ordering asserted above, on the last run: the hold is
-    # released after the snapshot is saved and before the check, and quiesced-one starts again
-    # after the release. Not necessarily before the check: the release only sets the start off.
-    quiesce_log = client.succeed("journalctl -b --no-pager -u restic-backups-quiesce.service -u restic-hold-quiesce.service -u quiesced-one.service").splitlines()
-    last = lambda match: max(i for i, line in enumerate(quiesce_log) if match(line))
-    saved = last(lambda line: "snapshot " in line and " saved" in line)
-    hold_released = last(lambda line: "Stopped restic backup quiesce reading its stopServices" in line)
-    checked = last(lambda line: "no errors were found" in line)
-    restarted = last(lambda line: "Finished" in line and "quiesced-one" in line)
-    assert saved < hold_released < checked, quiesce_log[saved:checked + 1]
-    assert hold_released < restarted, quiesce_log[hold_released:]
+    # What is written after the snapshot is not in the backup, and what is deleted is.
+    start_held()
+    write_held("after")
+    client.succeed("rm /home/backup-user/held/deleted-meanwhile; echo x > /home/backup-user/held/created-meanwhile")
+    assert client.succeed(f"stat -c '%a %U:%G' {SNAPSHOTS}").strip() == "700 root:root"
+    client.fail(f"runuser -u backup-user -- ls {SNAPSHOTS}/held")
+    assert client.succeed(f"btrfs property get -ts {SNAPSHOTS}/held ro").strip() == "ro=true"
+    # Another backup meanwhile takes and deletes a snapshot of its own.
+    client.succeed("systemctl start restic-backups-normal-strict.service")
+    assert backup_ended("normal-strict") == "success"
+    client.wait_until_succeeds("systemctl show restic-snapshot-normal-strict.service -p ActiveState --value | grep -Fqx inactive")
+    assert snapshots() == ["held"], snapshots()
+    client.succeed("rm /run/backup-hold")
+    assert backup_ended() == "success"
+    snapshot_gone()
+    # At the original paths, by which the absolute exclude goes too.
+    target = restored("held")
+    for path in ["held/payload.txt", "with space/payload.txt", "single-file.txt"]:
+        client.succeed(f"grep -Fx before '{target}/home/backup-user/{path}'")
+    client.succeed(f"test -e {target}/home/backup-user/held/deleted-meanwhile")
+    client.fail(f"test -e {target}/home/backup-user/held/created-meanwhile")
+    client.fail(f"test -e {target}/home/backup-user/held/excluded")
+    recorded = json.loads(client.succeed(f"{rest_env('held')} ${pkgs.restic}/bin/restic snapshots --json latest"))
+    assert sorted(recorded[0]["paths"]) == sorted(PATHS), recorded
 
-    # A unit still starting when the backup begins is waited for, then stopped like the rest. The
-    # monitoring platform migrates its database before READY=1: a backup that took it for stopped
-    # would read the files under the migration, one that stopped it would roll the migration back.
-    client.succeed("systemctl stop quiesced-starting.service")
-    client.succeed("truncate -s 0 /home/backup-user/quiesce/quiesced-starting")
-    client.succeed("touch /run/quiesce-hold")
-    client.succeed("systemctl start --no-block quiesced-starting.service")
-    client.wait_until_succeeds("grep -Fqx starting /home/backup-user/quiesce/quiesced-starting")
-    client.succeed("systemctl start --no-block restic-backups-quiesce.service")
-    client.wait_until_succeeds("systemctl show restic-quiesce-quiesced-starting.service -p ActiveState --value | grep -Fqx activating")
-    # Without the wait, the quiesce unit stops it at once and restic is backing up within a second.
-    # With it, nothing moves until the start finishes, so the margin cannot make this flaky.
-    client.sleep(5)
-    assert client.succeed("systemctl show restic-backups-quiesce.service -p SubState --value").strip() == "start-pre"
-    assert client.succeed("systemctl show quiesced-starting.service -p ActiveState --value").strip() == "activating"
+    # A backup that fails while reading. (An unreadable file would not do: CAP_DAC_READ_SEARCH
+    # reads it.)
+    start_held()
+    backend.succeed("mkdir /var/lib/restic-normal/held/keys.bak && mv /var/lib/restic-normal/held/keys/* /var/lib/restic-normal/held/keys.bak/")
+    client.succeed("rm /run/backup-hold")
+    assert backup_ended() == "exit-code"
+    snapshot_gone()
+    backend.succeed("mv /var/lib/restic-normal/held/keys.bak/* /var/lib/restic-normal/held/keys/ && rmdir /var/lib/restic-normal/held/keys.bak")
 
-    client.succeed("rm /run/quiesce-hold")
-    client.wait_until_succeeds("systemctl show restic-backups-quiesce.service -p ActiveState --value | grep -Fqx inactive")
-    assert service_result("quiesce") == "success"
-    released()
-    client.succeed("systemctl is-active --quiet quiesced-starting.service")
-    client.succeed("mkdir -p /tmp/restic-quiesce-starting-restore")
-    client.succeed(f"RESTIC_REST_USERNAME=test-user RESTIC_REST_PASSWORD=backend-secret RESTIC_PASSWORD_FILE=/tmp/plain-repo-pw RESTIC_REPOSITORY={REPOS['quiesce']} ${pkgs.restic}/bin/restic restore latest --target /tmp/restic-quiesce-starting-restore")
-    snapshotted = client.succeed("cat /tmp/restic-quiesce-starting-restore/home/backup-user/quiesce/quiesced-starting").split()
-    assert snapshotted == ["starting", "running", "stopped"], snapshotted
+    # One that is killed.
+    start_held()
+    client.succeed("systemctl kill --signal=SIGKILL restic-backups-held.service")
+    assert backup_ended() == "signal"
+    snapshot_gone()
+    client.succeed("rm /run/backup-hold")
 
-    # A restart under way when the backup begins is let finish too, then the unit is stopped.
-    # Taking the unit for stopped while it is deactivating would let the restart's start half bring
-    # it up under restic; stopping it at once would cancel the restart, failing whoever asked for it.
-    client.succeed("truncate -s 0 /home/backup-user/quiesce/quiesced-starting")
-    client.succeed("touch /run/quiesce-stop-hold")
-    client.succeed("(systemctl restart quiesced-starting.service; echo $? > /tmp/quiesce-restart-rc) > /dev/null 2>&1 &")
-    client.wait_until_succeeds("systemctl show quiesced-starting.service -p ActiveState --value | grep -Fqx deactivating")
-    client.succeed("systemctl start --no-block restic-backups-quiesce.service")
-    client.wait_until_succeeds("systemctl show restic-quiesce-quiesced-starting.service -p ActiveState --value | grep -Fqx activating")
-    client.sleep(5)
-    assert client.succeed("systemctl show restic-backups-quiesce.service -p SubState --value").strip() == "start-pre"
-    assert client.succeed("systemctl show quiesced-starting.service -p ActiveState --value").strip() == "deactivating"
+    # A leftover in the way is deleted, not backed up.
+    write_held("stale")
+    client.succeed(f"btrfs subvolume snapshot -r /home {SNAPSHOTS}/held")
+    write_held("fresh")
+    client.succeed("systemctl start restic-backups-held.service")
+    snapshot_gone()
+    client.succeed(f"grep -Fx fresh {restored('fresh')}/home/backup-user/held/payload.txt")
 
-    client.succeed("rm /run/quiesce-stop-hold")
-    client.wait_until_succeeds("systemctl show restic-backups-quiesce.service -p ActiveState --value | grep -Fqx inactive")
-    assert service_result("quiesce") == "success"
-    released()
-    assert client.succeed("cat /tmp/quiesce-restart-rc").strip() == "0", "the restart was cancelled"
-    client.succeed("systemctl is-active --quiet quiesced-starting.service")
-    client.succeed("mkdir -p /tmp/restic-quiesce-restart-restore")
-    client.succeed(f"RESTIC_REST_USERNAME=test-user RESTIC_REST_PASSWORD=backend-secret RESTIC_PASSWORD_FILE=/tmp/plain-repo-pw RESTIC_REPOSITORY={REPOS['quiesce']} ${pkgs.restic}/bin/restic restore latest --target /tmp/restic-quiesce-restart-restore")
-    snapshotted = client.succeed("cat /tmp/restic-quiesce-restart-restore/home/backup-user/quiesce/quiesced-starting").split()
-    assert snapshotted == ["stopped", "starting", "running", "stopped"], snapshotted
+    # --- what a snapshot would leave out fails the backup, before restic runs ---
+    def refused(name, message):
+        runs = client.succeed(f"systemctl show restic-backups-{name}.service -p InvocationID --value")
+        client.fail(f"systemctl start restic-backups-{name}.service")
+        log = client.succeed(f"journalctl -b --no-pager -o cat -u restic-snapshot-{name}.service -n 12")
+        assert message in log, log
+        assert client.succeed(f"systemctl show restic-backups-{name}.service -p InvocationID --value") == runs, "the backup ran"
+        snapshot_gone(name)
 
-    # --- two backups sharing a unit: one downtime, started again after the last reader ---
-    # quiesce holds quiesced-two while its restic is stalled on a frozen server; quiesce-shared, on
-    # the other server, reads the same files meanwhile and releases its own hold. quiesced-two must
-    # stay down for the stalled backup and come back once that is done too. The server is frozen
-    # while quiesce's quiesce units wait on quiesced-starting: after its repository was opened,
-    # before restic backup talks to it.
-    write_rest_credentials("quiesce-shared")
-    client.succeed("touch /run/quiesce-hold")
-    client.succeed("systemctl restart --no-block quiesced-starting.service")
-    client.wait_until_succeeds("systemctl show quiesced-starting.service -p ActiveState --value | grep -Fqx activating")
-    client.succeed("systemctl start --no-block restic-backups-quiesce.service")
-    client.wait_until_succeeds("systemctl show restic-quiesce-quiesced-starting.service -p ActiveState --value | grep -Fqx activating")
-    backend.succeed("systemctl kill --signal=SIGSTOP restic-rest-normal.service")
-    client.succeed("rm /run/quiesce-hold")
-    client.wait_until_succeeds("systemctl show restic-hold-quiesce.service -p ActiveState --value | grep -Fqx active")
-    client.fail("systemctl is-active --quiet quiesced-two.service")
+    write_rest_credentials("spanning")
+    client.succeed("mkdir -p /var/lib/spanning")
+    refused("spanning", "the backup paths span multiple subvolumes: /var/lib/spanning is in /, the ones before it in /home")
 
-    client.succeed("systemctl start restic-backups-quiesce-shared.service")
-    assert service_result("quiesce-shared") == "success"
-    assert client.succeed("systemctl show restic-backups-quiesce.service -p ActiveState --value").strip() == "activating"
-    # quiesce-shared released its hold before its check, seconds ago: had that started quiesced-two
-    # again, it would be running by now.
-    assert quiesce_state("quiesced-two") == "active", quiesce_state("quiesced-two")
-    client.fail("systemctl is-active --quiet quiesced-two.service")
-    client.succeed("mkdir -p /tmp/restic-quiesce-shared-restore")
-    client.succeed(f"RESTIC_PASSWORD_FILE=/tmp/plain-repo-pw RESTIC_REPOSITORY={REPOS['quiesce-shared']} ${pkgs.restic}/bin/restic restore latest --target /tmp/restic-quiesce-shared-restore")
-    client.succeed("grep -Fx stopped /tmp/restic-quiesce-shared-restore/home/backup-user/quiesce/quiesced-two")
+    client.succeed("btrfs subvolume create /home/backup-user/held/nested")
+    refused("held", "the backup paths span multiple subvolumes: /home/backup-user/held/nested, in /home/backup-user/held")
+    client.succeed("btrfs subvolume delete /home/backup-user/held/nested")
 
-    backend.succeed("systemctl kill --signal=SIGCONT restic-rest-normal.service")
-    client.wait_until_succeeds("systemctl show restic-backups-quiesce.service -p ActiveState --value | grep -Eqx 'inactive|failed'", timeout=300)
-    assert service_result("quiesce") == "success", service_result("quiesce")
-    released()
-    for u in QUIESCED:
-        client.succeed(f"systemctl is-active --quiet {u}.service")
+    client.succeed("mkdir /home/backup-user/held/mounted && mount -t tmpfs none /home/backup-user/held/mounted")
+    refused("held", "the backup paths span multiple subvolumes: /home/backup-user/held/mounted, in /home/backup-user/held")
+    client.succeed("umount /home/backup-user/held/mounted")
 
-    # --- a unit crash-looping when the backup begins ---
-    # Waiting out RestartSec it is "activating", with nothing under way: it is stopped, which cancels
-    # the pending restart, and started after the backup. The backup phase is stalled on a frozen
-    # server, as above, for several RestartSec, and the start is made to succeed meanwhile: a
-    # restart nobody cancelled would bring the unit up under restic.
-    client.succeed("touch /run/quiesce-fail-quiesced-crashing")
-    client.succeed("systemctl restart --no-block quiesced-crashing.service")
-    client.wait_until_succeeds("systemctl show quiesced-crashing.service -p SubState --value | grep -q '^auto-restart'")
-    client.succeed("touch /run/quiesce-hold")
-    client.succeed("systemctl restart --no-block quiesced-starting.service")
-    client.wait_until_succeeds("systemctl show quiesced-starting.service -p ActiveState --value | grep -Fqx activating")
-    client.succeed("systemctl start --no-block restic-backups-quiesce.service")
-    client.wait_until_succeeds("systemctl show restic-quiesce-quiesced-starting.service -p ActiveState --value | grep -Fqx activating")
-    backend.succeed("systemctl kill --signal=SIGSTOP restic-rest-normal.service")
-    client.succeed("rm /run/quiesce-hold")
-    client.wait_until_succeeds("systemctl show restic-hold-quiesce.service -p ActiveState --value | grep -Fqx active")
-    client.succeed("rm /run/quiesce-fail-quiesced-crashing")
-    client.sleep(6)
-    # "failed" when the automatic restart came due between the quiesce unit's look and its stop: the
-    # stop then lands on a start under way, which fails, and a stop job leaves a failure as "failed".
-    crashing = client.succeed("systemctl show quiesced-crashing.service -p ActiveState --value").strip()
-    assert crashing in ("inactive", "failed"), crashing
-    assert client.succeed("systemctl show restic-backups-quiesce.service -p ActiveState --value").strip() == "activating"
+    client.succeed("mkdir -p /home/backup-user/elsewhere && mount --bind /home/backup-user/elsewhere /home/backup-user/held")
+    refused("held", "/home/backup-user/held is in /home/backup-user/held, a bind mount")
+    client.succeed("umount /home/backup-user/held")
 
-    backend.succeed("systemctl kill --signal=SIGCONT restic-rest-normal.service")
-    client.wait_until_succeeds("systemctl show restic-backups-quiesce.service -p ActiveState --value | grep -Eqx 'inactive|failed'", timeout=300)
-    assert service_result("quiesce") == "success", service_result("quiesce")
-    released()
-    for u in QUIESCED:
-        client.succeed(f"systemctl is-active --quiet {u}.service")
+    client.succeed("mount -t tmpfs none /home/backup-user/held")
+    refused("held", "/home/backup-user/held is not on btrfs")
+    client.succeed("umount /home/backup-user/held")
 
-    # --- a running unit that crashed just before the backup ---
-    # Still cleaning up, it is "deactivating" with no job queued, like a unit being stopped by hand,
-    # but on its way to an automatic restart. It is waited for, then stopped like the crash loop
-    # above, and started after the backup. Taken for stopped by hand, it would be left down for good:
-    # the backup's stop, pending as the cleanup ends, suppresses the automatic restart. The sleep is
-    # for the quiesce unit to look while it is deactivating, TCG included; once it has looked, it
-    # can only be waiting.
-    client.succeed("touch /run/quiesce-crash-hold")
-    client.succeed("systemctl kill --signal=SIGKILL quiesced-crashed.service")
-    client.wait_until_succeeds("systemctl show quiesced-crashed.service -p SubState --value | grep -Fqx stop-post")
-    client.succeed("systemctl start --no-block restic-backups-quiesce.service")
-    client.wait_until_succeeds("systemctl show restic-quiesce-quiesced-crashed.service -p ActiveState --value | grep -Fqx activating")
-    client.sleep(10)
-    assert client.succeed("systemctl show quiesced-crashed.service -p ActiveState --value").strip() == "deactivating"
-    assert client.succeed("systemctl show restic-backups-quiesce.service -p SubState --value").strip() == "start-pre"
-    client.succeed("rm /run/quiesce-crash-hold")
-    client.wait_until_succeeds("systemctl show restic-backups-quiesce.service -p ActiveState --value | grep -Eqx 'inactive|failed'", timeout=300)
-    assert service_result("quiesce") == "success", service_result("quiesce")
-    released()
-    for u in QUIESCED:
-        client.succeed(f"systemctl is-active --quiet {u}.service")
+    client.succeed("mv /home/backup-user/held /home/backup-user/held.away")
+    # Without the reason, which is in the host's language.
+    refused("held", "realpath: /home/backup-user/held: ")
+    client.succeed("mv /home/backup-user/held.away /home/backup-user/held")
 
-    # --- a start that fails after the backup ---
-    # restic-restart-<unit> owns it: the quiesce unit is done, and the start is retried every 15
-    # minutes. `restart` rather than `start` below: a start would wait the 15 minutes out.
-    def restart_state(unit):
-        return client.succeed(f"systemctl show restic-restart-{unit}.service -p ActiveState --value").strip()
-
-    def failed_start():
-        client.succeed("touch /run/quiesce-fail-quiesced-one")
-        client.succeed("systemctl start restic-backups-quiesce.service")
-        assert service_result("quiesce") == "success"
-        released()
-        assert quiesce_state("quiesced-one") == "inactive", quiesce_state("quiesced-one")
-        client.succeed("systemctl is-failed --quiet quiesced-one.service")
-        # Waiting out RestartSec.
-        assert restart_state("quiesced-one") == "activating", restart_state("quiesced-one")
-
-    failed_start()
-    client.fail("systemctl restart restic-restart-quiesced-one.service")
-    assert restart_state("quiesced-one") == "activating", restart_state("quiesced-one")
-    client.succeed("rm /run/quiesce-fail-quiesced-one")
-    client.succeed("systemctl restart restic-restart-quiesced-one.service")
-    client.succeed("systemctl is-active --quiet quiesced-one.service")
-    assert restart_state("quiesced-one") == "inactive", restart_state("quiesced-one")
-
-    # The next backup of the unit takes a pending retry over and starts the unit after itself. The
-    # unit is failed by then, which by itself would not get it started.
-    failed_start()
-    client.succeed("rm /run/quiesce-fail-quiesced-one")
-    client.succeed("systemctl start restic-backups-quiesce.service")
-    assert service_result("quiesce") == "success"
-    released()
-    client.succeed("systemctl is-active --quiet quiesced-one.service")
-    assert restart_state("quiesced-one") == "inactive", restart_state("quiesced-one")
-
-    # Stopping the retry gives up on it. What is left is a unit failed for whatever reason, and a
-    # backup leaves that alone: it is not the unit's supervisor.
-    failed_start()
-    client.succeed("systemctl stop restic-restart-quiesced-one.service")
-    client.succeed("rm /run/quiesce-fail-quiesced-one")
-    client.succeed("systemctl start restic-backups-quiesce.service")
-    assert service_result("quiesce") == "success"
-    released()
-    client.succeed("systemctl is-failed --quiet quiesced-one.service")
-    assert restart_state("quiesced-one") == "inactive", restart_state("quiesced-one")
-    client.succeed("systemctl reset-failed quiesced-one.service")
-    client.succeed("systemctl start quiesced-one.service")
-    for u in QUIESCED:
-        client.succeed(f"systemctl is-active --quiet {u}.service")
+    # --- no backup without the cleanup ---
+    # A plain directory is not a snapshot, so the cleanup cannot delete it and fails.
+    client.succeed(f"mkdir {SNAPSHOTS}/not-a-snapshot")
+    client.fail("systemctl restart restic-snapshots-cleanup.service")
+    client.fail("systemctl start restic-backups-held.service")
+    assert client.succeed(f"ls -A {SNAPSHOTS}").split() == ["not-a-snapshot"]
+    client.succeed(f"rmdir {SNAPSHOTS}/not-a-snapshot")
+    # And the next backup tries the cleanup again.
+    client.succeed("systemctl start restic-backups-held.service")
+    snapshot_gone()
 
     backend.succeed("set -- /var/lib/restic-normal/check-damaged/data/*/*; rm \"$1\"")
     client.fail("systemctl start restic-backups-check-damaged.service")
@@ -916,8 +690,7 @@ nixpkgs.lib.nixos.runTest {
 
     # --- the sandbox, from the inside: each phase's probe fails the unit on a breach ---
     write_rest_credentials("sandbox")
-    write_payload("sandbox", "sandbox payload")
-    client.succeed("install -m 0600 -o root -g root /dev/null /home/backup-user/sandbox/root-only")
+    client.succeed("install -d -m 0700 -o backup-user -g users /var/lib/sandbox-private && install -m 0600 -o root -g root /dev/null /var/lib/sandbox-private/root-only")
     client.succeed("install -d -m 0755 /var/lib/sandbox-outside && echo visible > /var/lib/sandbox-outside/world-readable && chmod 0644 /var/lib/sandbox-outside/world-readable")
     client.succeed("echo secret > /root/sandbox-outside")
     client.succeed("install -d -m 0755 /var/lib/sandbox-inside && echo inside > /var/lib/sandbox-inside/world-readable && chmod 0644 /var/lib/sandbox-inside/world-readable")
@@ -928,7 +701,7 @@ nixpkgs.lib.nixos.runTest {
         assert f"sandbox probe ({phase}): ok" in probe_log, probe_log
     # The root-only file was read: it is in the snapshot.
     sandbox_env = f"RESTIC_REST_USERNAME=test-user RESTIC_REST_PASSWORD=backend-secret RESTIC_PASSWORD_FILE=/tmp/plain-repo-pw RESTIC_REPOSITORY={REPOS['sandbox']}"
-    client.succeed(f"{sandbox_env} ${pkgs.restic}/bin/restic ls latest | grep -Fx /home/backup-user/sandbox/root-only")
+    client.succeed(f"{sandbox_env} ${pkgs.restic}/bin/restic ls latest | grep -Fx /var/lib/sandbox-private/root-only")
 
     # --- TLS through the system CA store, test CA included ---
     backend.wait_for_open_port(8003)
@@ -954,5 +727,28 @@ nixpkgs.lib.nixos.runTest {
     # the test shell runs with pipefail, and restic dies of SIGPIPE).
     client.succeed(f"{tls_env} SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt SSL_CERT_DIR=/var/empty timeout 30 ${pkgs.restic}/bin/restic snapshots > /tmp/tls-control.log 2>&1 || true")
     client.succeed("grep -F 'certificate signed by unknown authority' /tmp/tls-control.log")
+
+    # --- a power cut during a backup ---
+    # Last, as it takes the client's clock back to where it booted. Its snapshot is still there
+    # after it, and so is one of a backup this configuration does not have (any more). The boot's
+    # cleanup deletes both, and a backup due before it is done, as a Persistent= timer's can be,
+    # waits for it. The cleanup is held to give the backup something to wait for.
+    start_held()
+    client.succeed(f"btrfs subvolume snapshot -r / {SNAPSHOTS}/no-longer-configured")
+    client.succeed("touch /var/lib/cleanup-hold && sync")
+    client.crash()
+    client.start()
+    client.wait_until_succeeds("systemctl show restic-snapshots-cleanup.service -p ActiveState --value | grep -Fqx activating")
+    assert snapshots() == ["held", "no-longer-configured"], snapshots()
+    client.succeed("systemctl start --no-block restic-backups-held.service")
+    # Without the ordering the snapshot unit deletes the leftover of its own at once. With it nothing
+    # moves until the cleanup is let go, so the margin cannot make this flaky.
+    client.sleep(5)
+    assert unit_list("restic-snapshot-held.service", "ActiveState") == ["inactive"]
+    assert snapshots() == ["held", "no-longer-configured"], snapshots()
+    client.succeed("rm /var/lib/cleanup-hold")
+    client.wait_until_succeeds("journalctl -b --no-pager -o cat -u restic-backups-held.service | grep -F 'no errors were found'", timeout=300)
+    assert backup_ended() == "success"
+    snapshot_gone()
   '';
 }

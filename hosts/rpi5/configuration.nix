@@ -394,12 +394,10 @@ in
 
   # Nightly backup of everything on this host that needs one -- the measurement database, the
   # password manager's store (pw-mgr, below) and the media library's (media-store, below) -- in
-  # one snapshot to the BorgBase repository (restic module imported above). The services are
-  # stopped for the backup phase only, since a SQLite file read while its service writes can be
-  # torn, and released for starting again before the prune and check phases; nothing is stopped
-  # until the repository has been opened. No tunnel needs the same treatment: each dials its
-  # service's socket lazily, once per stream, so it rides out the restart (the notes on their
-  # `after` in modules/monitoring-platform-tunnel.nix and modules/e2ee-store-tunnel.nix).
+  # one restic snapshot to the BorgBase repository (restic module imported above). The services
+  # keep running: restic reads a btrfs snapshot of the root subvolume, which has all three at the
+  # same moment. Each keeps its state in one SQLite database with a write-ahead log, and a
+  # snapshot is to that what a power cut is, so a restored database recovers as it is opened.
   #
   # The media library's tracks are not in this backup: they live in S3 alone (blob_target,
   # below), and /var/lib/media-store holds the rest of the library -- its metadata, package.json
@@ -443,7 +441,6 @@ in
   common.restic.backups.borgbase = resticLib.rest {
     credentialDirectory = "/etc/credentials/restic/borgbase";
     paths = [ "/var/lib/monitoring-platform" "/var/lib/pw-mgr" "/var/lib/media-store" ];
-    stopServices = [ "monitoring-platform.service" "pw-mgr.service" "media-store.service" ];
     # The repository is append-only: the backend answers every DELETE with 403, so
     # `forget --prune` cannot expire anything and, left strict, fails the whole unit --
     # taking the `check` that follows it down too, and eventually the monitoring restic

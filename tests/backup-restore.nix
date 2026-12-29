@@ -4,11 +4,15 @@
 # receiver (monitoring-platform), pw-mgr and media-store, restored into a host whose state is gone.
 #
 # tests/monitoring/rpi.nix proves the backup *runs* on the deployed config (timer, credentials,
-# the services held down while restic reads them, the append-only prune) but never reads a
-# snapshot back. This one does: data goes in through each app's own API, the Pi's backup runs,
-# more data goes in after it as a control, the three state directories are deleted, and a
-# `restic restore` brings them back. Then each app is asked, through its API again, for what it
-# holds: everything from before the backup, byte for byte, and nothing from after it.
+# the services left running, the append-only prune) but never reads a snapshot back. This one does:
+# data goes in through each app's own API, the Pi's backup runs, more data goes in after it as a
+# control, the three state directories are deleted, and a `restic restore` brings them back. Then
+# each app is asked, through its API again, for what it holds: everything from before the backup,
+# byte for byte, and nothing from after it.
+#
+# Two of them are written to all through the backup, which reads a btrfs snapshot of databases in
+# use. What is restored has to be one moment of that: every write acknowledged before the backup
+# started, and no gap up to the last one that made it.
 #
 # The only test-only parts are the backup's target -- an append-only rest-server on loopback,
 # reached by provisioning the deployed credential directory with a blob that names it, as
@@ -41,7 +45,7 @@ nixpkgs.lib.nixos.runTest {
       creds = "${pkgs.systemd}/bin/systemd-creds";
     in
     {
-      imports = [ machineModule ];
+      imports = [ machineModule ../lib/test-btrfs-root.nix ];
 
       networking.hostName = "backup-restore";
       virtualisation.memorySize = lib.mkDefault 2048;
@@ -211,6 +215,32 @@ nixpkgs.lib.nixos.runTest {
         return blob
 
 
+    # Writes one numbered measurement batch and one numbered ref after the other, and logs each once
+    # the app has acknowledged it.
+    LIVE_WRITER = """
+    set -eu
+    i=0
+    while [ ! -e /tmp/live-stop ]; do
+      i=$((i + 1))
+      mp-make-sample --device-id live-$i /tmp/live.pb
+      curl -sS --fail-with-body --unix-socket MP_SOCKET -H 'Authorization: Bearer MP_KEY' -X POST -H 'Content-Type: application/x-protobuf' --data-binary @/tmp/live.pb http://localhost/v1/logs
+      echo $i >> /tmp/live-monitoring-platform
+      curl -sS --fail-with-body --unix-socket PW_SOCKET -H 'Origin: http://localhost' -b /tmp/live.jar -X PUT -H 'Content-Type: application/json' -d '{\"blob\": \"BLOB\"}' http://localhost/api/v1/refs/live-$i
+      echo $i >> /tmp/live-pw-mgr
+      sleep 0.1
+    done
+    """
+
+
+    def acknowledged(app):
+        return int(machine.succeed(f"wc -l < /tmp/live-{app}"))
+
+
+    def invocations():
+        # Changes with every start of a unit.
+        return machine.succeed(f"systemctl show {' '.join(UNITS)} -p InvocationID --value").split()
+
+
     def listing(app):
         # Timestamps included: a restored row has to be the same row, not a lookalike.
         return (
@@ -240,18 +270,43 @@ nixpkgs.lib.nixos.runTest {
             assert [(r["name"], r["blob"]) for r in refs["refs"]] == [("head", blob)], refs
             kept[app] = (blob, (blobs, refs))
 
-    with subtest("the Pi's backup runs"):
+    with subtest("two of them are being written to"):
+        machine.succeed("pw-mgr user create live")
+        log_in("pw-mgr", "live")
+        live_blob = put_blob_and_ref("pw-mgr", "/tmp/live-blob")
+        machine.succeed("cp /tmp/pw-mgr.jar /tmp/live.jar")
+        writer = LIVE_WRITER.replace("MP_SOCKET", MP_SOCKET).replace("MP_KEY", mp_key)
+        writer = writer.replace("PW_SOCKET", APPS["pw-mgr"]).replace("BLOB", live_blob)
+        machine.succeed(f"cat > /tmp/live-writer.sh <<'EOF'\n{writer}\nEOF")
+        machine.succeed(
+            "systemd-run --unit=live-writer --setenv=PATH=/run/current-system/sw/bin "
+            "${pkgs.runtimeShell} /tmp/live-writer.sh"
+        )
+        machine.wait_until_succeeds("test \"$(wc -l < /tmp/live-pw-mgr)\" -ge 10")
+
+    with subtest("the Pi's backup runs, and the services keep running"):
+        running = invocations()
+        assert len(running) == 3, running
+        LIVE = ["monitoring-platform", "pw-mgr"]
+        live_before = {app: acknowledged(app) for app in LIVE}
         # By hand: its schedule is tests/monitoring/rpi.nix's subject. Type=oneshot, so this
         # returns when the backup, retention and check are done.
         machine.succeed("systemctl start restic-backups-borgbase.service")
+        live_after = {app: acknowledged(app) for app in LIVE}
+        machine.succeed("systemctl is-active live-writer.service")
+        for app in LIVE:
+            assert live_after[app] > live_before[app], f"nothing was written to {app} during the backup"
+        assert invocations() == running, "a service was restarted"
         # A missing credential makes ConditionPathExists skip the unit, and a skipped start
         # still exits 0.
         ran = machine.succeed("systemctl show restic-backups-borgbase.service -p ConditionResult --value")
         assert ran.strip() == "yes", "the backup was skipped"
         snapshots = json.loads(machine.succeed(f"{RESTIC} snapshots --json"))
         assert len(snapshots) == 1, snapshots
-        # The backup stopped all three to read them, and started them again.
-        wait_until_serving()
+        machine.wait_until_succeeds("systemctl show restic-snapshot-borgbase.service -p ActiveState --value | grep -Fqx inactive")
+        assert machine.succeed("ls -A /var/lib/restic-snapshots") == ""
+        machine.succeed("touch /tmp/live-stop")
+        machine.wait_until_succeeds("systemctl show live-writer.service -p ActiveState --value | grep -Fqx inactive")
 
     with subtest("more data after the backup, which the restore must not bring back"):
         mp_post_sample(mp_key, "after-backup")
@@ -284,6 +339,30 @@ nixpkgs.lib.nixos.runTest {
         machine.succeed(
             f"runuser -u {MP_USER} -- {SQLITE} 'file:{MP_DB}?mode=ro' 'pragma integrity_check' | grep -Fx ok"
         )
+
+    with subtest("the live writes: one moment during the backup"):
+        def check_live(app, present):
+            # The numbers are in the order they were written, so no gap means no write is missing
+            # that a later one made it without. One more than was logged by the end can be there:
+            # stored, its acknowledgement still to be logged.
+            assert present == list(range(1, len(present) + 1)), (app, present)
+            assert live_before[app] <= len(present) <= live_after[app] + 1, (app, len(present), live_before, live_after)
+
+        written = acknowledged("monitoring-platform")
+        batches = {i: len(mp_ids(mp_key, f"live-{i}")) for i in range(1, written + 1)}
+        # Each batch is one transaction of three measurements: all of it or nothing.
+        assert set(batches.values()) <= {0, 3}, batches
+        check_live("monitoring-platform", [i for i, count in batches.items() if count == 3])
+        log_in("pw-mgr", "live")
+        # One by one, as the listing is paged.
+        present = [
+            i for i in range(1, acknowledged("pw-mgr") + 1)
+            if machine.succeed(
+                "curl -s -o /dev/null -w '%{http_code}' -H 'Origin: http://localhost' -b /tmp/pw-mgr.jar "
+                f"--unix-socket {APPS['pw-mgr']} http://localhost/api/v1/refs/live-{i}"
+            ) == "200"
+        ]
+        check_live("pw-mgr", present)
 
     for app in APPS:
         with subtest(f"{app}: the user, blob and ref from before, nothing after"):
