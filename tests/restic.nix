@@ -165,10 +165,11 @@ nixpkgs.lib.nixos.runTest {
     };
 
     # Held between taking its snapshot and reading it while /run/backup-hold exists. The paths are
-    # in /home, a subvolume of its own; one has a space in it and one is a file.
+    # in /home, a subvolume of its own; one has characters in it that systemd gives a meaning to and
+    # one is a file.
     common.restic.backups.held = resticLib.rest {
       credentialDirectory = "/etc/credentials/restic/held";
-      paths = [ "/home/backup-user/held" "/home/backup-user/with space" "/home/backup-user/single-file.txt" ];
+      paths = [ "/home/backup-user/held" "/home/backup-user/odd 100%h:b" "/home/backup-user/single-file.txt" ];
       exclude = [ "/home/backup-user/held/excluded" ];
       prune.opts = [ "--keep-last 99" ];
       timerConfig = null;
@@ -386,7 +387,7 @@ nixpkgs.lib.nixos.runTest {
     def exec_paths(unit):
         return re.findall(r"path=(\S+) ;", client.succeed(f"systemctl show {unit} -p ExecStart --value"))
 
-    # Each backup is one unit, run as a dynamic user holding only CAP_DAC_READ_SEARCH. What restic
+    # restic runs in one unit per backup, as a dynamic user holding only CAP_DAC_READ_SEARCH. What it
     # may touch is decided per run by the Landlock sandbox the wrapper starts it in; the only mounts
     # are the snapshot's files over the backup paths.
     unit = "restic-backups-append-ignored.service"
@@ -449,7 +450,8 @@ nixpkgs.lib.nixos.runTest {
         for prop in ["Requires", "After"]:
             assert needs in unit_list(unit, prop), (unit, prop)
     assert unit_list("restic-snapshot-held.service", "StopWhenUnneeded") == ["yes"]
-    # At boot and never again: a switch restarting either would delete a snapshot being read.
+    # At boot, and not again once it has succeeded: a switch restarting either unit would delete a
+    # snapshot being read.
     assert unit_list("restic-snapshots-cleanup.service", "WantedBy") == ["multi-user.target"]
     assert unit_list("restic-snapshots-cleanup.service", "ActiveState") == ["active"]
     for unit in ["restic-snapshot-held.service", "restic-snapshots-cleanup.service"]:
@@ -541,7 +543,7 @@ nixpkgs.lib.nixos.runTest {
 
     # --- the backup reads a snapshot ---
     SNAPSHOTS = "/var/lib/restic-snapshots"
-    PATHS = ["/home/backup-user/held", "/home/backup-user/with space", "/home/backup-user/single-file.txt"]
+    PATHS = ["/home/backup-user/held", "/home/backup-user/odd 100%h:b", "/home/backup-user/single-file.txt"]
 
     def snapshots():
         # As btrfs has them too: a deleted one must not merely be out of sight.
@@ -577,10 +579,10 @@ nixpkgs.lib.nixos.runTest {
         return f"RESTIC_REST_USERNAME=test-user RESTIC_REST_PASSWORD=backend-secret RESTIC_PASSWORD_FILE=/tmp/plain-repo-pw RESTIC_REPOSITORY={REPOS[name]}"
 
     def write_held(content):
-        client.succeed(f"echo {content} | tee {' '.join(repr(p) for p in ['/home/backup-user/held/payload.txt', '/home/backup-user/with space/payload.txt', '/home/backup-user/single-file.txt'])}")
+        client.succeed(f"echo {content} | tee {' '.join(repr(p) for p in ['/home/backup-user/held/payload.txt', '/home/backup-user/odd 100%h:b/payload.txt', '/home/backup-user/single-file.txt'])}")
 
     write_rest_credentials("held")
-    client.succeed("mkdir -p '/home/backup-user/with space'")
+    client.succeed("mkdir -p '/home/backup-user/odd 100%h:b'")
     write_held("before")
     client.succeed("echo x > /home/backup-user/held/deleted-meanwhile; echo x > /home/backup-user/held/excluded")
 
@@ -601,7 +603,7 @@ nixpkgs.lib.nixos.runTest {
     snapshot_gone()
     # At the original paths, by which the absolute exclude goes too.
     target = restored("held")
-    for path in ["held/payload.txt", "with space/payload.txt", "single-file.txt"]:
+    for path in ["held/payload.txt", "odd 100%h:b/payload.txt", "single-file.txt"]:
         client.succeed(f"grep -Fx before '{target}/home/backup-user/{path}'")
     client.succeed(f"test -e {target}/home/backup-user/held/deleted-meanwhile")
     client.fail(f"test -e {target}/home/backup-user/held/created-meanwhile")

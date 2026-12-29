@@ -26,7 +26,7 @@
 ### Snapshotting
 
 * at the start, it creates a read-only btrfs snapshot of the subvolume that contains the directories to back up
-    * if the directories span multiple subvolumes the backup fails
+    * if the directories span multiple subvolumes or contain mount the backup fails
     * the path is `/var/lib/restic-snapshots/<backup name>`
         * only root and the backup has access to this directory
     * if a snapshot already exists there then it is deleted first

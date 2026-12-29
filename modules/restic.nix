@@ -314,8 +314,8 @@ let
   cleanupService = {
     description = "Delete the restic snapshots a power cut left behind";
     wantedBy = [ "multi-user.target" ];
-    # At boot only: run again under a backup, it would delete the snapshot being read. So it stays
-    # active, and a switch leaves it alone.
+    # Once per boot: run again under a backup, it would delete the snapshot being read. So it stays
+    # active, and a switch leaves it alone. Only if it failed does the next backup run it again.
     restartIfChanged = false;
     serviceConfig = snapshotServiceConfig // {
       ExecStart = lib.getExe cleanupScript;
@@ -352,7 +352,12 @@ let
     };
   };
 
-  # One unit per backup, upstream's restic-backups-<name> with its timer. The unit runs as a
+  # A path as BindReadOnlyPaths= takes it inside double quotes: a bare ":" would end it and a bare
+  # "%" start a specifier. systemd only warns about a line it cannot parse, and then runs the unit
+  # without that mount. Not \" for a quote, which ends the string all the same.
+  escapeBindPath = lib.replaceStrings [ "\\" "\"" ":" "%" ] [ "\\\\" "\\x22" "\\:" "%%" ];
+
+  # The unit restic runs in, upstream's restic-backups-<name> with its timer. It runs as a
   # dynamic user holding only CAP_DAC_READ_SEARCH (read any file, whatever its owner and mode),
   # and what restic may touch is decided per run by the Landlock sandbox above, not by mounts: the
   # ones here only swap the backup paths for their copies in the snapshot. The systemd hardening
@@ -370,8 +375,8 @@ let
       serviceConfig = {
         # The snapshot's files, at the paths they were taken from: the repository, the excludes and
         # the sandbox all go by the original paths. A missing source fails the unit, so restic
-        # never falls back to the live files or to an empty directory. Quoted for spaces.
-        BindReadOnlyPaths = lib.imap0 (index: path: ''"/run/${snapshotUnit name}/${toString index}:${path}"'') backup.paths;
+        # never falls back to the live files or to an empty directory.
+        BindReadOnlyPaths = lib.imap0 (index: path: ''"/run/${snapshotUnit name}/${toString index}:${escapeBindPath path}"'') backup.paths;
         # Backend/repo secrets are systemd-creds-encrypted blobs on disk, decrypted at
         # runtime into $CREDENTIALS_DIRECTORY (never plaintext at rest, never in git/store).
         LoadCredentialEncrypted = map (credential: "${credential}:${credentialPath backup credential}") (credentialNames backup);
