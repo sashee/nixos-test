@@ -40,6 +40,7 @@
 #### filesystem
 
 filtered for only the useful drives
+deduplicated by the filesystem UUID and f_fsid
 
 * attributes:
     * mountpoint
@@ -49,12 +50,22 @@ filtered for only the useful drives
     * total_bytes: f_blocks * f_frsize
     * free_bytes: f_bfree * f_frsize
     * available_bytes: f_bavail * f_frsize
-    * lifetime_written_bytes: /sys/fs/<fstype>/<dev>/lifetime_write_kbytes * 1024,
-      ext4 and f2fs only; persists across reboots; <dev> is the block device the mount
-      sits on (mmcblk0p2, dm-0 under LUKS)
-    * errors_count: /sys/fs/<fstype>/<dev>/errors_count, only ext4
-    * last_error_seconds_ago: /sys/fs/<fstype>/<dev>/last_error_time, only ext4, missing if 0
-    * warning_count: /sys/fs/<fstype>/<dev>/warning_count, only ext4
+* sub measurements:
+    * btrfs: if the filesystem is btrfs, from /sys/fs/btrfs/<uuid>
+        * attributes:
+            * mountpoint
+            * uuid
+        * body:
+            * write_errs, read_errs, flush_errs, corruption_errs, generation_errs:
+              devinfo/<devid>/error_stats, summed over the devices
+            * unallocated_bytes: total_bytes - sum of allocation/{data,metadata,system}/disk_total
+            * data_total_bytes: allocation/data/total_bytes
+            * data_used_bytes: allocation/data/bytes_used
+            * metadata_total_bytes: allocation/metadata/total_bytes
+            * metadata_used_bytes: allocation/metadata/bytes_used
+            * commits, total_commit_ms, max_commit_ms: commit_stats
+            * last_scrub_seconds_ago: mtime of /var/lib/btrfs/scrub.status.<uuid>
+            * scrub_uncorrectable_errors, scrub_corrected_errors, scrub_super_errors: from the same status file, summed over the devices
 
 #### drive
 
@@ -161,7 +172,7 @@ for each /sys/class/hwmon/hwmon*/<prefix><num>_input and <prefix><num>_<threshol
 #### unit
 
 for every failing systemd unit plus [chronyd, dnscrypt-proxy, iroh-ssh, iroh-ssh-failsafe, connectivity-fallback-*, connectivity-watchdog,
-  time-correction, restic-*, nix-gc, nixos-upgrade, mp-collector, system-metrics, system-metrics-dns]
+  time-correction, restic-*, nix-gc, nixos-upgrade, mp-collector, system-metrics, system-metrics-dns, btrfs-scrub]
 
 * attributes:
     * unit: name
@@ -175,7 +186,7 @@ for every failing systemd unit plus [chronyd, dnscrypt-proxy, iroh-ssh, iroh-ssh
 
 #### timer
 
-for every systemd timer in [nixos-upgrade, nix-gc, connectivity-watchdog, time-correction, fstrim]
+for every systemd timer in [nixos-upgrade, nix-gc, connectivity-watchdog, time-correction, fstrim, btrfs-scrub]
 
 * attributes:
     * unit: name
