@@ -385,7 +385,7 @@ distinct operators, an empty or unknown server list, and a marker path
 `RuntimeDirectory` cannot create.
 
 `modules/restic.nix` configures named restic backups using systemd credentials.
-Each backup `<name>` is one unit, `restic-backups-<name>`, with its timer. It runs as a
+Each backup `<name>` runs in `restic-backups-<name>`, which has a timer. It runs as a
 dynamic user holding only `CAP_DAC_READ_SEARCH` (read any file, whatever its owner and
 mode), and every restic run goes through a Landlock sandbox (`setpriv`) that decides
 what restic may touch:
@@ -399,22 +399,23 @@ Either way restic can read the store, its credentials, `/etc/resolv.conf` and
 files, not looking them up, so names and metadata elsewhere stay visible. TLS trusts the
 system CA store (`security.pki.caBundle`, so `security.pki.certificateFiles` applies).
 
-The repository is opened (or initialised), the backup's sandbox built and stale locks
-cleared before anything in `stopServices` is stopped, so an unreachable backend or a
-missing backup path leaves those units alone. They are released right after the backup,
-before retention and check, and when the backup fails too. Only units that were running
-or on their way up are started again (a crash loop waiting out `RestartSec` included); a
-unit stopped by hand, or failed, is left as it is. A start or restart under way when the
-backup begins is waited for rather than cut short.
+Restic reads a read-only btrfs snapshot, so the services using the files keep running, and
+what it reads is one moment in time. To a service the snapshot is what a power cut would
+have left: fine for a database with a write-ahead log, but not for something that cannot
+recover from one. Three units run in order, and a failure of one keeps the next from
+starting:
 
-Stopping goes through units, so that backups sharing a unit share its downtime: each
-stopped unit gets one `restic-quiesce-<unit>`, which stops it when started and starts it
-again when stopped, and each backup a `restic-hold-<name>` that requires those. The
-backup starts its hold before reading and stops it right after (`BindsTo=` stops it
-however the backup ends), and systemd stops a quiesce unit once no hold requires it
-(`StopWhenUnneeded=`). The start itself is `restic-restart-<unit>`, which retries a
-failed start every 15 minutes until it succeeds; the next backup of the unit takes a
-pending retry over, and `systemctl stop restic-restart-<unit>` gives up on it.
+- `restic-snapshots-cleanup`: once per boot, deletes everything in
+  `/var/lib/restic-snapshots`, which is what a power cut during a backup leaves behind.
+- `restic-snapshot-<name>`: deletes a leftover of its own, then snapshots the subvolume
+  holding the backup paths to `/var/lib/restic-snapshots/<name>`. It is stopped, and the
+  snapshot deleted, when the backup ends, however it ends.
+- `restic-backups-<name>`: has the snapshot's files mounted over the original paths, so the
+  repository, the excludes and a restore all go by the original paths.
+
+The backup paths have to be on btrfs, in one subvolume, with no other subvolume or mount
+inside (`/home` is usually a subvolume of its own); the backup fails otherwise, since those
+would be empty in the snapshot. Paths in several subvolumes need a backup each.
 
 Each backup expects a credential directory of systemd-creds-encrypted files, each
 encrypted with `--name=` set to its file name. The repository location is one of them,
@@ -435,7 +436,6 @@ common.restic.backups.home = common.lib.restic.rest {
   credentialDirectory = "/etc/credentials/restic/home";
   paths = [ "/home/sashee" ];
   exclude = [ ".stversions" ];
-  stopServices = [ "syncthing.service" ];
 };
 
 common.restic.backups.photos = common.lib.restic.s3 {

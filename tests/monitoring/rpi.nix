@@ -8,8 +8,7 @@
 #
 # On top of the real config it layers three test-only things:
 #   - the real borgbase backup re-pointed at an in-VM REST server, so the restic check reports
-#     for real and the backup's stopServices path runs against the real receiver, pw-mgr and
-#     media-store,
+#     for real and the backup runs next to the real receiver, pw-mgr and media-store,
 #   - a mocked nixos-rebuild so the (real, enabled) auto-upgrade succeeds in a VM, and
 #   - nix.gc.automatic off, so a warp-triggered catch-up GC can't starve the monitoring run.
 # smart stays [SKIP] (the Pi's real setting, untouched).
@@ -46,7 +45,7 @@ nixpkgs.lib.nixos.runTest {
   skipLint = true;
 
   nodes.client = { lib, ... }: {
-    imports = [ machineModule ];
+    imports = [ machineModule ../../lib/test-btrfs-root.nix ];
 
     # Plain value beats the Pi config's mkDefault "nixos-rpi5"; connectivity to the
     # platform is by its node name, so the client's own hostname is cosmetic here.
@@ -232,26 +231,29 @@ nixpkgs.lib.nixos.runTest {
     client.fail("systemctl cat restic-backups-borgbase.service | grep -E 'RESTIC_REPOSITORY=|repo[.]borgbase|rest:'")
     client.succeed("systemctl show restic-backups-borgbase.timer -p Persistent --value | grep -F yes")
     client.succeed("systemctl show restic-backups-borgbase.timer -p TimersCalendar --value | grep -F '*-*-* 05:00:00'")
-    # The backup holds the receiver, pw-mgr and media-store stopped for the backup phase
-    # (restic-hold-borgbase, through a shared restic-quiesce-<unit> each) and releases them before
-    # prune/check. restic runs as a dynamic user with CAP_DAC_READ_SEARCH, in a Landlock sandbox
-    # that lets the backup phase read the three state directories and nothing else of the host's.
-    client.succeed("systemctl cat restic-backups-borgbase.service | grep -E '^ExecStartPre=\\+.*/systemctl start restic-hold-borgbase[.]service$'")
-    client.succeed("systemctl cat restic-backups-borgbase.service | grep -E '^ExecStart=\\+.*/systemctl stop restic-hold-borgbase[.]service$'")
-    held = client.succeed("systemctl show restic-hold-borgbase.service -p Requires --value").split()
-    assert {
-        "restic-quiesce-monitoring-platform.service",
-        "restic-quiesce-pw-mgr.service",
-        "restic-quiesce-media-store.service",
-    } <= set(held), held
+    # The backup reads a btrfs snapshot, taken by restic-snapshot-borgbase, so the receiver, pw-mgr
+    # and media-store keep running. restic runs as a dynamic user with CAP_DAC_READ_SEARCH, in a
+    # Landlock sandbox that lets the backup phase read the three state directories and nothing
+    # else of the host's.
+    client.succeed("systemctl show restic-backups-borgbase.service -p Requires --value | grep -Fw restic-snapshot-borgbase.service")
     client.succeed("systemctl cat restic-backups-borgbase.service | grep -Fx 'DynamicUser=true'")
     client.succeed("systemctl cat restic-backups-borgbase.service | grep -Fx 'AmbientCapabilities=CAP_DAC_READ_SEARCH'")
-    sandbox = client.succeed("systemctl cat restic-backups-borgbase.service | grep -o '/nix/store/[^ ]*/bin/restic-borgbase-sandbox'").strip()
+    # The unit runs restic through a wrapper, and that runs it in the sandbox.
+    wrapper = client.succeed("systemctl cat restic-backups-borgbase.service | grep -o '/nix/store/[^ ]*/bin/restic-borgbase ' | sort -u").strip()
+    sandbox = client.succeed(f"grep -o '/nix/store/[^ ]*/bin/restic-borgbase-sandbox' {wrapper} | sort -u").strip()
     for path in ["/var/lib/monitoring-platform", "/var/lib/pw-mgr", "/var/lib/media-store"]:
         client.succeed(f"grep -F 'paths=(' {sandbox} | grep -Fw {path}")
     client.succeed("systemctl is-active --quiet monitoring-platform.service")
     client.succeed("systemctl is-active --quiet pw-mgr.service")
     client.succeed("systemctl is-active --quiet media-store.service")
+
+    # Changes with every start of a unit.
+    def invocations():
+        units = "monitoring-platform.service pw-mgr.service media-store.service"
+        return client.succeed(f"systemctl show {units} -p InvocationID --value").split()
+
+    running = invocations()
+    assert len(running) == 3, running
 
     def quiesce_monitoring():
         # Pause the timer and drain any in-flight run before touching the platform log, so a
@@ -335,30 +337,10 @@ nixpkgs.lib.nixos.runTest {
     # and the append-only server has nothing to refuse yet.
     assert len(snapshot_ids()) == 1, snapshot_ids()
     assert refusals() == 0
-    # The receiver, pw-mgr and media-store were down while restic read them and started again once
-    # the backup released its hold, which it does before the check -- on the real config, ordering,
-    # not just liveness. The release only sets the start off (systemd then stops the quiesce units,
-    # which starts the services), so they may still be starting while the check runs: the order is
-    # checked against the hold's release, and liveness waited for. Last occurrence of each: all
-    # also started at boot, and only this one backup run has happened so far.
-    for unit in ["monitoring-platform.service", "pw-mgr.service", "media-store.service"]:
-        client.wait_until_succeeds(f"systemctl is-active --quiet {unit}", timeout=300)
-    hold = "restic-hold-borgbase.service"
-    backup_log = client.succeed(
-        "journalctl -b --no-pager -u restic-backups-borgbase.service"
-        f" -u {hold} -u monitoring-platform.service -u pw-mgr.service -u media-store.service"
-    ).splitlines()
-    last = lambda match: max(i for i, line in enumerate(backup_log) if match(line))
-    hold_description = client.succeed(f"systemctl show {hold} -p Description --value").strip()
-    saved = last(lambda line: "snapshot " in line and " saved" in line)
-    hold_released = last(lambda line: f"Stopped {hold_description}" in line)
-    checked = last(lambda line: "no errors were found" in line)
-    assert saved < hold_released < checked, backup_log[saved:checked + 1]
-    for unit in ["monitoring-platform.service", "pw-mgr.service", "media-store.service"]:
-        description = client.succeed(f"systemctl show {unit} -p Description --value").strip()
-        stopped = last(lambda line: f"Stopped {description}" in line)
-        restarted = last(lambda line: f"Started {description}" in line)
-        assert stopped < saved and hold_released < restarted, (unit, backup_log[stopped:])
+    # Neither stopped nor restarted for it, and the snapshot it read is gone again.
+    assert invocations() == running, (invocations(), running)
+    client.wait_until_succeeds("systemctl show restic-snapshot-borgbase.service -p ActiveState --value | grep -Fqx inactive")
+    assert client.succeed("ls -A /var/lib/restic-snapshots") == ""
     # Let the warm-up monitoring run (also fired by the jump) finish so its POSTs can't
     # leak into the next run's log after we reset it. `! systemctl is-active` is unreliable
     # here: common-monitoring.service is Type=oneshot, so while it runs it is in state
