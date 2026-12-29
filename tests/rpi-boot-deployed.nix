@@ -83,8 +83,8 @@ let
     ++ lib.optional (cfg.common.autoUpgrade.bootTarget != "/boot/normal")
       "the update process does not use /boot/normal as the boot target";
 
-  # partitions/main.md, "Periodic scrubbing". On only because the root above is btrfs, which no
-  # rpi test node has unless it builds one (tests/btrfs-scrub.nix does, on x86).
+  # partitions/main.md, "Periodic scrubbing". On only because the root above is btrfs, which an
+  # rpi test node has only if it asks for one (lib/test-btrfs-root.nix, tests/btrfs-scrub.nix).
   scrub =
     lib.optional (!cfg.common.btrfsScrub.enable) "the btrfs root is not scrubbed periodically"
     # "runs 30 minutes after boot and every 24 hours after that"

@@ -18,7 +18,8 @@
 # reached by provisioning the deployed credential directory with a blob that names it, as
 # tests/monitoring/rpi.nix does -- and the restore, run the way an operator would after losing
 # the SD card: with the repository location and passwords in hand, not with the Pi's
-# host-key-encrypted blobs, which go down with the card.
+# host-key-encrypted blobs, which go down with the card. The VM's disk is made btrfs, as the Pi's is
+# (lib/test-btrfs-root.nix).
 #
 # Not covered, on purpose: media-store's tracks. hosts/rpi5 sends offloadable blobs to S3 alone,
 # so they are not in this backup at all; what restic carries is the library's database (users,
