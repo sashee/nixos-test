@@ -41,6 +41,7 @@ struct Options {
     cpu_sample: Duration,
     dry_run: bool,
     sysfs_root: PathBuf,
+    btrfs_scrub_dir: PathBuf,
     hwmon_root: Option<PathBuf>,
     profiles_dir: PathBuf,
     flake_lock: Option<PathBuf>,
@@ -121,8 +122,11 @@ usage: system-metrics [options]
                             one copy of it
   --cpu-sample-seconds N    seconds between the two /proc/stat samples (default: 1)
   --sysfs-root PATH         root of sysfs, for the zram sweep, the block devices, the
-                            filesystems' lifetime writes and error counters, and the
-                            kernel's oops/warn/lockup counters (default: /sys)
+                            btrfs filesystems' own counters, and the kernel's
+                            oops/warn/lockup counters (default: /sys)
+  --btrfs-scrub-dir PATH    directory of btrfs-progs' scrub.status.<uuid> files. They are
+                            readable by root only; without them the scrub_* fields are null
+                            (default: /var/lib/btrfs)
   --hwmon-root PATH         hwmon class directory (default: <sysfs-root>/class/hwmon)
   --profiles-dir PATH       nix profiles directory (default: /nix/var/nix/profiles)
   --flake-lock PATH         deployed flake.lock; without it the common_* fields are null
@@ -172,6 +176,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
         cpu_sample: Duration::from_secs(1),
         dry_run: false,
         sysfs_root: PathBuf::from("/sys"),
+        btrfs_scrub_dir: PathBuf::from("/var/lib/btrfs"),
         hwmon_root: None,
         profiles_dir: PathBuf::from("/nix/var/nix/profiles"),
         flake_lock: None,
@@ -225,6 +230,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
                 options.cpu_sample = Duration::from_secs_f64(seconds);
             }
             "--sysfs-root" => options.sysfs_root = PathBuf::from(value("--sysfs-root")?),
+            "--btrfs-scrub-dir" => options.btrfs_scrub_dir = PathBuf::from(value("--btrfs-scrub-dir")?),
             "--hwmon-root" => options.hwmon_root = Some(PathBuf::from(value("--hwmon-root")?)),
             "--profiles-dir" => options.profiles_dir = PathBuf::from(value("--profiles-dir")?),
             "--flake-lock" => options.flake_lock = Some(PathBuf::from(value("--flake-lock")?)),
@@ -384,24 +390,28 @@ fn memory_record(sysfs_root: &Path) -> Record {
             "oom_kill",
             vmstat
                 .as_deref()
-                .and_then(|text| collect::parse_vmstat_counter(text, "oom_kill"))
+                .and_then(|text| collect::parse_named_counter(text, "oom_kill"))
                 .map(|count| Value::Int(count as i64)),
         )
 }
 
-/// One record per distinct filesystem. Bind mounts and the NixOS read-only `/nix/store` remount
-/// report the same `f_fsid` as the filesystem they come from, so keeping only the first
-/// mountpoint per fsid stops one disk being counted several times over.
+/// One record per distinct filesystem, and a second one with btrfs's own figures if it is btrfs.
+///
+/// Bind mounts and the NixOS read-only `/nix/store` remount report the same `f_fsid` as the
+/// filesystem they come from, so keeping only the first mountpoint per fsid stops one disk being
+/// counted several times over. Every btrfs subvolume has an `f_fsid` of its own, though, so there
+/// the filesystem's UUID is what decides.
 fn filesystem_records(
     exclude_fstypes: &[String],
     sysfs_root: &Path,
+    btrfs_scrub_dir: &Path,
     now_unix_micros: Option<u64>,
 ) -> Vec<Record> {
     let Some(mounts) = read("/proc/mounts") else {
         return Vec::new();
     };
 
-    let mut seen_fsids = Vec::new();
+    let mut seen = Vec::new();
     let mut records = Vec::new();
     for mount in collect::parse_mounts(&mounts, exclude_fstypes) {
         let usage = match collect::usage(Path::new(&mount.mountpoint)) {
@@ -414,16 +424,18 @@ fn filesystem_records(
                 continue;
             }
         };
-        if usage.fsid != 0 && seen_fsids.contains(&usage.fsid) {
+        let btrfs_uuid = (mount.fstype == "btrfs")
+            .then(|| btrfs_uuid(sysfs_root, usage.fsid))
+            .flatten();
+        // An f_fsid of 0 is a filesystem that has none, so it identifies nothing.
+        let identity = btrfs_uuid
+            .clone()
+            .or_else(|| (usage.fsid != 0).then(|| format!("{:016x}", usage.fsid)));
+        if identity.is_some() && seen.contains(&identity) {
             continue;
         }
-        seen_fsids.push(usage.fsid);
+        seen.push(identity);
 
-        let counters = filesystem_counters(
-            filesystem_sysfs_dir(sysfs_root, &mount).as_deref(),
-            &mount.fstype,
-            now_unix_micros,
-        );
         records.push(
             Record::new("system.filesystem")
                 .with_attr("mountpoint", Value::str(&mount.mountpoint))
@@ -431,72 +443,123 @@ fn filesystem_records(
                 .with_attr("fstype", Value::str(&mount.fstype))
                 .with_field("total_bytes", Value::Int(usage.total as i64))
                 .with_field("free_bytes", Value::Int(usage.free as i64))
-                .with_field("available_bytes", Value::Int(usage.available as i64))
-                .with_field("lifetime_written_bytes", counters.lifetime_written_bytes)
-                .with_field("errors_count", counters.errors_count)
-                .with_field("last_error_seconds_ago", counters.last_error_seconds_ago)
-                .with_field("warning_count", counters.warning_count),
+                .with_field("available_bytes", Value::Int(usage.available as i64)),
         );
+        records.extend(btrfs_uuid.map(|uuid| {
+            btrfs_record(
+                &mount.mountpoint,
+                &uuid,
+                usage.total,
+                sysfs_root,
+                btrfs_scrub_dir,
+                now_unix_micros,
+            )
+        }));
     }
     records
 }
 
-/// The filesystem's own sysfs directory, `<sysfs>/fs/<fstype>/<dev>`. Only ext4 and f2fs keep
-/// one in this shape, so for anything else there is nothing to find.
-///
-/// The block device is found through the mountpoint's `st_dev`, not the `/proc/mounts` source,
-/// which may be a `/dev/disk/by-*` link or a `/dev/mapper` name: this unit's `/dev` is private, so
-/// neither would resolve, while `/sys/dev/block/<major>:<minor>` names the device either way
-/// (`mmcblk0p2`, or `dm-0` under LUKS).
-fn filesystem_sysfs_dir(sysfs_root: &Path, mount: &collect::Mount) -> Option<PathBuf> {
-    if !matches!(mount.fstype.as_str(), "ext4" | "f2fs") {
-        return None;
-    }
-    let dev = rustix::fs::stat(Path::new(&mount.mountpoint)).ok()?.st_dev.into();
-    let device = fs::read_link(sysfs_root.join(format!(
-        "dev/block/{}:{}",
-        rustix::fs::major(dev),
-        rustix::fs::minor(dev)
-    )))
-    .ok()?;
-    Some(sysfs_root.join("fs").join(&mount.fstype).join(device.file_name()?))
+/// The UUID of the mounted btrfs an `f_fsid` belongs to: the kernel has a directory named after
+/// it under `/sys/fs/btrfs` for as long as it is mounted.
+fn btrfs_uuid(sysfs_root: &Path, f_fsid: u64) -> Option<String> {
+    fs::read_dir(sysfs_root.join("fs/btrfs"))
+        .ok()?
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .find(|name| collect::btrfs_fsid_matches(name, f_fsid))
 }
 
-/// What a filesystem counts about itself, beyond what statvfs can say.
-struct FsCounters {
-    lifetime_written_bytes: Option<Value>,
-    errors_count: Option<Value>,
-    last_error_seconds_ago: Option<Value>,
-    warning_count: Option<Value>,
+/// What btrfs counts about itself, and how its last scrub went.
+///
+/// The device error counters are kept on disk and only `btrfs device stats --reset` clears them.
+/// They are not everything a scrub can find: a scrub adds bad data blocks to them, but a metadata
+/// block with a bad checksum goes only into the scrub's own result, and so does a bad superblock.
+/// That is what the `scrub_*` fields are for.
+///
+/// `commits` and its times are since the mount.
+///
+/// `last_scrub_seconds_ago` is the status file's age. btrfs-progs rewrites the file at the end of a
+/// scrub and never on a read, so that is when the last one ended -- or, while one is running, a few
+/// seconds.
+fn btrfs_record(
+    mountpoint: &str,
+    uuid: &str,
+    total_bytes: u64,
+    sysfs_root: &Path,
+    scrub_dir: &Path,
+    now_unix_micros: Option<u64>,
+) -> Record {
+    let dir = sysfs_root.join("fs/btrfs").join(uuid);
+    let allocation = |name: &str| read_u64(dir.join("allocation").join(name));
+    let int = |value: Option<u64>| value.map(|n| Value::Int(n as i64));
+
+    let error_stats = btrfs_error_stats(&dir);
+    // Unknown if any device's counter is: a partial sum would read as a real one.
+    let device_errors = |name: &str| {
+        error_stats
+            .as_ref()?
+            .iter()
+            .map(|text| collect::parse_named_counter(text, name))
+            .sum::<Option<u64>>()
+    };
+
+    let commit_stats = read(dir.join("commit_stats"));
+    let commit_stat =
+        |name: &str| commit_stats.as_deref().and_then(|text| collect::parse_named_counter(text, name));
+
+    // What no block group has claimed yet. Metadata grows by taking from this, so with none left a
+    // filesystem can be out of space while df still shows some. statvfs's total is the devices'
+    // whole size only for data kept in a single copy, which is how every root here is made.
+    let unallocated = ["data", "metadata", "system"]
+        .iter()
+        .map(|kind| allocation(&format!("{kind}/disk_total")))
+        .sum::<Option<u64>>()
+        .and_then(|allocated| total_bytes.checked_sub(allocated));
+
+    let scrub_status = scrub_dir.join(format!("scrub.status.{uuid}"));
+    let scrub_text = read(&scrub_status);
+    let scrub_errors = |name: &str| {
+        scrub_text.as_deref().and_then(|text| collect::parse_scrub_counter(text, uuid, name))
+    };
+    let last_scrub_seconds_ago = modified_unix_micros(&scrub_status)
+        .zip(now_unix_micros)
+        .and_then(|(then, now)| systemd::seconds_since(now, then));
+
+    Record::new("system.filesystem.btrfs")
+        .with_attr("mountpoint", Value::str(mountpoint))
+        .with_attr("uuid", Value::str(uuid))
+        .with_field("write_errs", int(device_errors("write_errs")))
+        .with_field("read_errs", int(device_errors("read_errs")))
+        .with_field("flush_errs", int(device_errors("flush_errs")))
+        .with_field("corruption_errs", int(device_errors("corruption_errs")))
+        .with_field("generation_errs", int(device_errors("generation_errs")))
+        .with_field("unallocated_bytes", int(unallocated))
+        .with_field("data_total_bytes", int(allocation("data/total_bytes")))
+        .with_field("data_used_bytes", int(allocation("data/bytes_used")))
+        .with_field("metadata_total_bytes", int(allocation("metadata/total_bytes")))
+        .with_field("metadata_used_bytes", int(allocation("metadata/bytes_used")))
+        .with_field("commits", int(commit_stat("commits")))
+        .with_field("total_commit_ms", int(commit_stat("total_commit_ms")))
+        .with_field("max_commit_ms", int(commit_stat("max_commit_ms")))
+        .with_field("last_scrub_seconds_ago", last_scrub_seconds_ago.map(Value::Double))
+        .with_field("scrub_uncorrectable_errors", int(scrub_errors("uncorrectable_errors")))
+        .with_field("scrub_corrected_errors", int(scrub_errors("corrected_errors")))
+        .with_field("scrub_super_errors", int(scrub_errors("super_errors")))
 }
 
-/// Reads a filesystem's counters out of its sysfs directory, or nulls without one.
-///
-/// `lifetime_write_kbytes` is what the filesystem has written to its block device since it was
-/// created, kept in the superblock and so carried across reboots (ext4 and f2fs).
-///
-/// The error counters are ext4's alone, and they do not all live in the same place:
-/// `errors_count` and `last_error_time` are superblock fields, while `warning_count` is in memory
-/// and starts again from 0 at every mount. Any error also marks the filesystem for a full e2fsck,
-/// and that check clears the superblock's error fields -- so in practice all three reset across the
-/// reboot after an error. They are reported as read; reading them as deltas is the consumer's job.
-///
-/// `last_error_time` is wall-clock seconds, and 0 means no error has been recorded, which is a null
-/// rather than an age of 55 years.
-fn filesystem_counters(dir: Option<&Path>, fstype: &str, now_unix_micros: Option<u64>) -> FsCounters {
-    let number = |name: &str| dir.and_then(|dir| read_u64(dir.join(name)));
-    let ext4 = |name: &str| number(name).filter(|_| fstype == "ext4");
-    FsCounters {
-        lifetime_written_bytes: number("lifetime_write_kbytes")
-            .map(|kib| Value::Int(kib.saturating_mul(1024) as i64)),
-        errors_count: ext4("errors_count").map(|n| Value::Int(n as i64)),
-        last_error_seconds_ago: ext4("last_error_time")
-            .filter(|&seconds| seconds != 0)
-            .zip(now_unix_micros)
-            .and_then(|(seconds, now)| systemd::seconds_since(now, seconds.checked_mul(1_000_000)?))
-            .map(Value::Double),
-        warning_count: ext4("warning_count").map(|n| Value::Int(n as i64)),
-    }
+/// Every device's `error_stats`, or `None` if there are none or one cannot be read. A device whose
+/// counters btrfs could not load says `invalid` there, which has none of the names.
+fn btrfs_error_stats(dir: &Path) -> Option<Vec<String>> {
+    let stats: Vec<String> = fs::read_dir(dir.join("devinfo"))
+        .ok()?
+        .map(|device| read(device.ok()?.path().join("error_stats")))
+        .collect::<Option<_>>()?;
+    (!stats.is_empty()).then_some(stats)
+}
+
+fn modified_unix_micros(path: &Path) -> Option<u64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    Some(modified.duration_since(UNIX_EPOCH).ok()?.as_micros() as u64)
 }
 
 /// Every hwmon chip's readable attributes, one record per attribute.
@@ -1199,6 +1262,7 @@ fn run(options: Options) -> Result<(), String> {
         records.extend(filesystem_records(
             &options.exclude_fstypes,
             &options.sysfs_root,
+            &options.btrfs_scrub_dir,
             now_unix_micros,
         ));
     }
@@ -1568,99 +1632,131 @@ mod tests {
         }
     }
 
-    /// The sysfs shape of an ext4 filesystem that has had errors: the superblock's count and time,
-    /// and the in-memory warning count.
-    #[test]
-    fn an_ext4_filesystem_reports_its_error_counters() {
-        let dir = fixture_dir("ext4-errors");
-        write_files(&dir, &[
-            ("lifetime_write_kbytes", "20289097008\n"),
-            ("errors_count", "3\n"),
-            ("last_error_time", "1786190000\n"),
-            ("warning_count", "7\n"),
+    const BTRFS_UUID: &str = "aeb133da-7cd5-886b-8c01-349a3d792850";
+    const BTRFS_TOTAL: u64 = 31_617_712_128;
+
+    /// The Pi's root as its sysfs shows it, with `error_stats` for each device given.
+    fn btrfs_fixture(name: &str, error_stats: &[&str]) -> PathBuf {
+        let root = fixture_dir(name);
+        let dir = root.join("fs/btrfs").join(BTRFS_UUID);
+        write_files(&dir, &[(
+            "commit_stats",
+            "commits 286\ncur_commit_ms 0\nlast_commit_ms 38\nmax_commit_ms 4284\ntotal_commit_ms 16575\n",
+        )]);
+        write_files(&dir.join("allocation/data"), &[
+            ("disk_total", "10183770112\n"),
+            ("total_bytes", "10183770112\n"),
+            ("bytes_used", "6189899776\n"),
         ]);
-
-        let now = Some(1_786_190_100 * 1_000_000);
-        let counters = filesystem_counters(Some(&dir), "ext4", now);
-        fs::remove_dir_all(&dir).unwrap();
-
-        assert_eq!(counters.lifetime_written_bytes, Some(Value::Int(20289097008 * 1024)));
-        assert_eq!(counters.errors_count, Some(Value::Int(3)));
-        assert_eq!(counters.last_error_seconds_ago, Some(Value::Double(100.0)));
-        assert_eq!(counters.warning_count, Some(Value::Int(7)));
-    }
-
-    /// A healthy ext4: a `last_error_time` of 0 means "never", which is no age at all -- reading
-    /// it as a timestamp would report the error as 55 years old.
-    #[test]
-    fn an_ext4_filesystem_without_errors_has_no_error_age() {
-        let dir = fixture_dir("ext4-clean");
-        write_files(&dir, &[
-            ("lifetime_write_kbytes", "8\n"),
-            ("errors_count", "0\n"),
-            ("last_error_time", "0\n"),
-            ("warning_count", "0\n"),
+        // dup: twice as much on the disk as it holds.
+        write_files(&dir.join("allocation/metadata"), &[
+            ("disk_total", "2684354560\n"),
+            ("total_bytes", "1342177280\n"),
+            ("bytes_used", "375898112\n"),
         ]);
-
-        let counters = filesystem_counters(Some(&dir), "ext4", Some(1_786_190_100 * 1_000_000));
-        fs::remove_dir_all(&dir).unwrap();
-
-        assert_eq!(counters.errors_count, Some(Value::Int(0)));
-        assert_eq!(counters.last_error_seconds_ago, None);
-        assert_eq!(counters.warning_count, Some(Value::Int(0)));
+        write_files(&dir.join("allocation/system"), &[("disk_total", "67108864\n")]);
+        for (devid, stats) in (1..).zip(error_stats) {
+            write_files(&dir.join(format!("devinfo/{devid}")), &[("error_stats", stats)]);
+        }
+        root
     }
 
-    /// An error stamped after "now" is a clock that has not caught up yet (the Pi before its first
-    /// sync), and a negative age would be a lie; so is any age without a wall clock at all.
     #[test]
-    fn an_error_age_needs_a_clock_that_is_past_the_error() {
-        let dir = fixture_dir("ext4-future");
-        write_files(&dir, &[("last_error_time", "1786190000\n")]);
-
-        let early = filesystem_counters(Some(&dir), "ext4", Some(1_000_000 * 1_000_000));
-        let unknown = filesystem_counters(Some(&dir), "ext4", None);
-        fs::remove_dir_all(&dir).unwrap();
-
-        assert_eq!(early.last_error_seconds_ago, None);
-        assert_eq!(unknown.last_error_seconds_ago, None);
-    }
-
-    /// The error counters are ext4's: f2fs reports its lifetime writes and nothing else, even if
-    /// a file of the same name were there, and a filesystem with no sysfs directory reports nulls.
-    #[test]
-    fn error_counters_are_ext4_only() {
-        let dir = fixture_dir("f2fs");
-        write_files(&dir, &[
-            ("lifetime_write_kbytes", "4\n"),
-            ("errors_count", "5\n"),
-            ("last_error_time", "1786190000\n"),
-            ("warning_count", "6\n"),
+    fn a_btrfs_filesystem_reports_its_own_figures_and_its_last_scrub() {
+        let root = btrfs_fixture("btrfs", &[
+            "write_errs 1\nread_errs 2\nflush_errs 3\ncorruption_errs 4\ngeneration_errs 5\n",
+            "write_errs 10\nread_errs 20\nflush_errs 30\ncorruption_errs 40\ngeneration_errs 50\n",
         ]);
+        let scrub_dir = root.join("scrub");
+        let status_name = format!("scrub.status.{BTRFS_UUID}");
+        let status = format!(
+            "scrub status:1\n{BTRFS_UUID}:1|super_errors:1|uncorrectable_errors:2|corrected_errors:3|canceled:0|finished:1\n"
+        );
+        write_files(&scrub_dir, &[(&status_name, &status)]);
+        let ended = modified_unix_micros(&scrub_dir.join(&status_name)).unwrap();
 
-        let f2fs = filesystem_counters(Some(&dir), "f2fs", Some(1_786_190_100 * 1_000_000));
-        fs::remove_dir_all(&dir).unwrap();
+        let record =
+            btrfs_record("/", BTRFS_UUID, BTRFS_TOTAL, &root, &scrub_dir, Some(ended + 90_500_000));
+        fs::remove_dir_all(&root).unwrap();
 
-        assert_eq!(f2fs.lifetime_written_bytes, Some(Value::Int(4096)));
-        assert_eq!(f2fs.errors_count, None);
-        assert_eq!(f2fs.last_error_seconds_ago, None);
-        assert_eq!(f2fs.warning_count, None);
-
-        let none = filesystem_counters(None, "ext4", Some(1));
-        assert_eq!(none.lifetime_written_bytes, None);
-        assert_eq!(none.errors_count, None);
-        assert_eq!(none.warning_count, None);
+        assert_eq!(record.event_name, "system.filesystem.btrfs");
+        assert_eq!(record.attributes, vec![
+            ("mountpoint".to_owned(), Value::str("/")),
+            ("uuid".to_owned(), Value::str(BTRFS_UUID)),
+        ]);
+        // The whole body, so a field that is dropped, renamed or read from the wrong file shows.
+        assert_eq!(record.body, [
+            ("write_errs", Value::Int(11)),
+            ("read_errs", Value::Int(22)),
+            ("flush_errs", Value::Int(33)),
+            ("corruption_errs", Value::Int(44)),
+            ("generation_errs", Value::Int(55)),
+            // What `btrfs filesystem usage` said for these numbers.
+            ("unallocated_bytes", Value::Int(18_682_478_592)),
+            ("data_total_bytes", Value::Int(10_183_770_112)),
+            ("data_used_bytes", Value::Int(6_189_899_776)),
+            ("metadata_total_bytes", Value::Int(1_342_177_280)),
+            ("metadata_used_bytes", Value::Int(375_898_112)),
+            ("commits", Value::Int(286)),
+            ("total_commit_ms", Value::Int(16_575)),
+            ("max_commit_ms", Value::Int(4_284)),
+            ("last_scrub_seconds_ago", Value::Double(90.5)),
+            ("scrub_uncorrectable_errors", Value::Int(2)),
+            ("scrub_corrected_errors", Value::Int(3)),
+            ("scrub_super_errors", Value::Int(1)),
+        ].map(|(key, value)| (key.to_owned(), value)));
     }
 
-    /// Filesystems the sysfs directory is not looked up for at all.
+    /// A filesystem that has never been scrubbed has no status file. That is not a clean scrub, so
+    /// the fields are null rather than 0.
     #[test]
-    fn only_ext4_and_f2fs_have_a_sysfs_directory_to_read() {
-        let mount = |fstype: &str| collect::Mount {
-            device: "/dev/vda".to_owned(),
-            mountpoint: "/".to_owned(),
-            fstype: fstype.to_owned(),
-        };
-        assert_eq!(filesystem_sysfs_dir(Path::new("/sys"), &mount("xfs")), None);
-        assert_eq!(filesystem_sysfs_dir(Path::new("/sys"), &mount("vfat")), None);
+    fn a_btrfs_that_was_never_scrubbed_has_no_scrub_result() {
+        let root = btrfs_fixture("btrfs-unscrubbed", &["write_errs 0\nread_errs 0\n"]);
+        let record = btrfs_record("/", BTRFS_UUID, BTRFS_TOTAL, &root, &root.join("none"), Some(1));
+        fs::remove_dir_all(&root).unwrap();
+
+        let body = body_of(&record);
+        for key in ["last_scrub_seconds_ago", "scrub_uncorrectable_errors", "scrub_corrected_errors", "scrub_super_errors"] {
+            assert_eq!(body[key], &Value::Null, "{key}");
+        }
+        // The rest does not depend on it.
+        assert_eq!(body["write_errs"], &Value::Int(0));
+        assert_eq!(body["commits"], &Value::Int(286));
+    }
+
+    /// btrfs prints `invalid` for a device whose counters it could not load. The other device's
+    /// zeros are not the filesystem's.
+    #[test]
+    fn btrfs_error_counters_are_unknown_if_one_device_has_none() {
+        let healthy = "write_errs 0\nread_errs 0\nflush_errs 0\ncorruption_errs 0\ngeneration_errs 0\n";
+        let root = btrfs_fixture("btrfs-invalid", &[healthy, "invalid\n"]);
+        let record = btrfs_record("/", BTRFS_UUID, BTRFS_TOTAL, &root, &root, Some(1));
+        let nothing =
+            btrfs_record("/", BTRFS_UUID, BTRFS_TOTAL, Path::new("/nonexistent"), &root, Some(1));
+        fs::remove_dir_all(&root).unwrap();
+
+        for record in [&record, &nothing] {
+            let body = body_of(record);
+            for key in ["write_errs", "read_errs", "flush_errs", "corruption_errs", "generation_errs"] {
+                assert_eq!(body[key], &Value::Null, "{key}");
+            }
+        }
+        assert_eq!(body_of(&nothing)["unallocated_bytes"], &Value::Null);
+    }
+
+    #[test]
+    fn a_btrfs_mount_finds_its_uuid_among_the_mounted_ones() {
+        let root = btrfs_fixture("btrfs-uuid", &[]);
+        fs::create_dir_all(root.join("fs/btrfs/features")).unwrap();
+        fs::create_dir_all(root.join("fs/btrfs/4c5b1e0e-0000-4000-8000-000000000000")).unwrap();
+        // Subvolume 258, the Pi's /nix/store.
+        let found = btrfs_uuid(&root, 0x41aca139_22b00740);
+        let unknown = btrfs_uuid(&root, 0x41aca139_22b00741);
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(found.as_deref(), Some(BTRFS_UUID));
+        assert_eq!(unknown, None);
+        assert_eq!(btrfs_uuid(Path::new("/nonexistent"), 0x41aca139_22b00740), None);
     }
 
     /// A host with no zram sums to zero, not to null: no zram means no RAM spent on swap.

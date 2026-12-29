@@ -28,6 +28,8 @@ nixpkgs.lib.nixos.runTest {
     # The upgrade would fail in a VM (no /etc/nixos), and across the power cut below it would
     # run at boot next to the scrub; this test is about the scrub.
     common.autoUpgrade.enable = lib.mkForce false;
+    # The healthcheck runs here for its lines about this disk; there is nowhere to send them.
+    common.monitoring.report.enable = lib.mkForce false;
 
     virtualisation.diskImage = null;
     virtualisation.useDefaultFilesystems = false;
@@ -43,7 +45,7 @@ nixpkgs.lib.nixos.runTest {
     ];
   };
 
-  testScript = ''
+  testScript = { nodes, ... }: ''
     import mmap
     import os
     import subprocess
@@ -118,6 +120,28 @@ nixpkgs.lib.nixos.runTest {
     def finished_days_ago(days):
         machine.succeed(f"touch -d '{days} days ago' {status_file}")
 
+    def healthcheck(check):
+        """What a run of the daily healthcheck says about one of its checks."""
+        machine.succeed("systemctl reset-failed common-monitoring.service")
+        # Its verdict is not this test's: other checks need credentials the node does not have.
+        machine.execute("systemctl start common-monitoring.service")
+        invocation = unit("common-monitoring.service", "InvocationID")
+        log = f"journalctl _SYSTEMD_INVOCATION_ID={invocation} -o cat"
+        machine.wait_until_succeeds(f"{log} | grep -q '^status='", timeout=30)
+        return [line for line in machine.succeed(log).splitlines() if f"] {check}: " in line]
+
+    # The Pi reports measurements, the laptop only the healthcheck.
+    HAS_METRICS = ${if nodes.machine.common.systemMetrics.enable then "True" else "False"}
+
+    def metrics(kind, attribute):
+        """The body of the one record of this type the metrics producer would send now."""
+        found = [
+            line for line in machine.succeed(f"system-metrics --dry-run --only {kind.removesuffix('.btrfs')}").splitlines()
+            if line.startswith(f"record {kind} |") and f" {attribute} " in line
+        ]
+        assert len(found) == 1, (kind, attribute, found)
+        return dict(field.split("=", 1) for field in found[0].split("| body: ")[1].split())
+
     boot()
     uuid = machine.succeed("findmnt -no UUID /").strip()
     status_file = f"/var/lib/btrfs/scrub.status.{uuid}"
@@ -146,12 +170,43 @@ nixpkgs.lib.nixos.runTest {
 
     with subtest("no status file: the resume finds nothing, and a scrub starts"):
         machine.succeed(f"test ! -e {status_file}")
+        assert healthcheck("btrfs-scrub") == ["[SKIP] btrfs-scrub: / has not been scrubbed yet"]
+        if HAS_METRICS:
+            body = metrics("system.filesystem.btrfs", "mountpoint=/")
+            assert body["last_scrub_seconds_ago"] == "null", body
         before = scrubs_started()
         run()
         logged("nothing to resume")
         assert scrubs_started() == before + 1
         r = record()
         assert (r["finished"], r["canceled"], r["t_resumed"]) == (1, 0, 0), r
+
+    with subtest("the healthcheck and the metrics report the clean scrub, once for the whole filesystem"):
+        # A second subvolume mounted next to /, as the Pi has: to statvfs and df a filesystem of
+        # its own, with the same figures.
+        machine.succeed(
+            "btrfs subvolume create /second-subvolume",
+            "mkdir -p /mnt/second",
+            "mount -o subvol=second-subvolume /dev/disk/by-id/virtio-btrfsroot /mnt/second",
+        )
+        [scrub] = healthcheck("btrfs-scrub")
+        assert scrub.startswith("[OK] btrfs-scrub: / last scrub (finished, "), scrub
+        assert scrub.endswith(") found no uncorrectable errors"), scrub
+        reported_disks = {line.split()[2] for line in healthcheck("disk-space")}
+        mounted = set(machine.succeed("findmnt -t btrfs -no TARGET --list").split())
+        assert {"/", "/mnt/second"} <= mounted, mounted
+        assert reported_disks & mounted == {"/"}, (reported_disks, mounted)
+
+        if HAS_METRICS:
+            usage = metrics("system.filesystem", "fstype=btrfs")
+            assert usage["total_bytes"] == str(2 * 1024 ** 3), usage
+            body = metrics("system.filesystem.btrfs", f"uuid={uuid}")
+            assert body["scrub_uncorrectable_errors"] == "0", body
+            assert 0 <= float(body["last_scrub_seconds_ago"]) < 600, body
+            # Watched by name, so a scrub that stops being scheduled shows.
+            assert metrics("system.unit", "unit=btrfs-scrub.service")["result"] == "success"
+            metrics("system.timer", "unit=btrfs-scrub.timer")
+        machine.succeed("umount /mnt/second")
 
     with subtest("the last scrub finished within 7 days: nothing to do"):
         finished_days_ago(6)
@@ -249,11 +304,24 @@ nixpkgs.lib.nixos.runTest {
         # The kernel names the file, which is what a repair starts from.
         assert "scrub-test/victim" in kernel_log(), "no scrub error names the file"
 
+        found = r["uncorrectable_errors"]
+        def reported():
+            [line] = healthcheck("btrfs-scrub")
+            assert line.startswith("[FAIL] btrfs-scrub: / last scrub (finished, "), line
+            assert line.endswith(f") found {found} uncorrectable errors"), line
+            if HAS_METRICS:
+                body = metrics("system.filesystem.btrfs", f"uuid={uuid}")
+                assert body["scrub_uncorrectable_errors"] == str(found), body
+                assert int(body["corruption_errs"]) >= r["csum_errors"], (body, r)
+        reported()
+
         # The failed unit is cleared by the next run, which finds a finished pass and skips:
         # a damaged disk is not read end to end every day.
         before = scrubs_started()
         run()
         logged("within 7 days: nothing to do")
         assert scrubs_started() == before
+        # The damage is still there, and so are the reports of it.
+        reported()
   '';
 }

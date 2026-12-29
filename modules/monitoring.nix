@@ -66,6 +66,7 @@ let
       cfg.tools.nftables
       cfg.tools.smartmontools
       cfg.tools.systemd
+      cfg.tools.util-linux
     ];
     text = ''
       log_file="$(mktemp)"
@@ -74,6 +75,7 @@ let
       report_enabled=${lib.escapeShellArg (lib.boolToString cfg.report.enable)}
       smart_enabled=${lib.escapeShellArg (lib.boolToString cfg.smart.enable)}
       restic_enabled=${lib.escapeShellArg (lib.boolToString cfg.restic.enable)}
+      btrfs_scrub_enabled=${lib.escapeShellArg (lib.boolToString cfg.btrfsScrub.enable)}
       disk_space_enabled=${lib.escapeShellArg (lib.boolToString cfg.diskSpace.enable)}
       monitoring_auto_upgrade_enabled=${lib.escapeShellArg (lib.boolToString cfg.autoUpgrade.enable)}
       system_auto_upgrade_enabled=${lib.escapeShellArg (lib.boolToString config.system.autoUpgrade.enable)}
@@ -274,7 +276,59 @@ let
           else
             ok "disk-space: $target is $used% full ($used_h / $size_h)"
           fi
-        done < <(df --local -B1 --output=target,fstype,pcent,used,size | awk 'NR > 1')
+        # df lists every btrfs subvolume that is mounted, all with the same figures: one line per
+        # filesystem is enough.
+        done < <(df --local -B1 --output=source,target,fstype,pcent,used,size \
+          | awk 'NR > 1 && !($3 == "btrfs" && seen[$1]++) { print $2, $3, $4, $5, $6 }')
+      }
+
+      # The scrub unit's own state cannot answer this: it fails on uncorrectable errors, but the
+      # next day's run finds a finished scrub, skips and succeeds. btrfs-progs' status file keeps
+      # the last scrub's counts until the next one, one line per device.
+      check_btrfs_scrub() {
+        if [ "$btrfs_scrub_enabled" != "true" ]; then
+          skip "btrfs-scrub: disabled"
+          return 0
+        fi
+
+        uuid="$(findmnt -no UUID / || true)"
+        if [ -z "$uuid" ]; then
+          fail "btrfs-scrub: cannot tell the UUID of /"
+          return 0
+        fi
+
+        status_file="/var/lib/btrfs/scrub.status.$uuid"
+        if [ ! -e "$status_file" ]; then
+          skip "btrfs-scrub: / has not been scrubbed yet"
+          return 0
+        fi
+
+        # Prints the sum and whether every device's scrub ran to its end, or nothing if any
+        # device's line lacks the count: an unreadable result must not pass for a clean one.
+        result="$(awk -F'|' -v prefix="$uuid:" '
+          index($1, prefix) == 1 {
+            devices++
+            delete field
+            for (i = 2; i <= NF; i++) { split($i, kv, ":"); field[kv[1]] = kv[2] }
+            if (field["uncorrectable_errors"] ~ /^[0-9]+$/) counted++
+            errors += field["uncorrectable_errors"]
+            if (field["finished"] == 1 && field["canceled"] == 0) finished++
+          }
+          END {
+            if (devices > 0 && counted == devices)
+              print errors, (finished == devices ? "finished" : "unfinished")
+          }
+        ' "$status_file")"
+        read -r errors state <<< "$result"
+        when="$(date -u -r "$status_file" +%Y-%m-%dT%H:%M:%SZ)"
+
+        if [ -z "$errors" ]; then
+          fail "btrfs-scrub: cannot read the last scrub's result from $status_file"
+        elif [ "$errors" -gt 0 ]; then
+          fail "btrfs-scrub: / last scrub ($state, $when) found $errors uncorrectable errors"
+        else
+          ok "btrfs-scrub: / last scrub ($state, $when) found no uncorrectable errors"
+        fi
       }
 
       check_auto_upgrade() {
@@ -411,6 +465,7 @@ let
       check_smart
       check_restic
       check_disk_space
+      check_btrfs_scrub
       check_auto_upgrade
       check_nix_gc
       check_generations
@@ -509,6 +564,7 @@ in
       nftables = lib.mkPackageOption pkgs "nftables" { };
       smartmontools = lib.mkPackageOption pkgs "smartmontools" { };
       systemd = lib.mkPackageOption pkgs "systemd" { };
+      util-linux = lib.mkPackageOption pkgs "util-linux" { };
     };
 
     smart.enable = lib.mkOption {
@@ -535,6 +591,17 @@ in
         default = import ../lib/exclude-fs-types.nix;
         description = "Filesystem types ignored by the disk-space check.";
       };
+    };
+
+    btrfsScrub.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = (config.common ? btrfsScrub) && config.common.btrfsScrub.enable;
+      defaultText = lib.literalExpression "config.common.btrfsScrub.enable";
+      description = ''
+        Whether to check that the last btrfs scrub of the root filesystem found no
+        uncorrectable errors. Fails until a later scrub is clean, so after repairing the
+        damage run `btrfs scrub start -B /` to clear it.
+      '';
     };
 
     restic = {

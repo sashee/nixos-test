@@ -67,6 +67,10 @@ let
     ++ map (name: "restic-backups-${name}.service")
       (lib.attrNames (commonFeature [ "restic" "backups" ] { }))
     ++ lib.optional config.nix.gc.automatic "nix-gc.service"
+    # Its `result` is only news for a day: a scrub that found uncorrectable errors fails the unit,
+    # and the next day's run finds a finished scrub, skips and succeeds. The lasting facts are
+    # `system.filesystem.btrfs`'s scrub_* fields.
+    ++ lib.optional (commonFeature [ "btrfsScrub" "enable" ] false) "btrfs-scrub.service"
     ++ lib.optional config.system.autoUpgrade.enable "nixos-upgrade.service"
     # The two USB producers. Unlike this one they are long-running, so `active` is a fact about
     # them rather than an artefact of being mid-run -- and their characteristic failure, exiting and
@@ -134,7 +138,8 @@ let
       "connectivity-watchdog.timer"
     ++ lib.optional (commonFeature [ "timeSync" "enable" ] false) "time-correction.timer"
     ++ lib.optional (commonFeature [ "thingspeak" "enable" ] false) "thingspeak.timer"
-    ++ lib.optional config.services.fstrim.enable "fstrim.timer";
+    ++ lib.optional config.services.fstrim.enable "fstrim.timer"
+    ++ lib.optional (commonFeature [ "btrfsScrub" "enable" ] false) "btrfs-scrub.timer";
 
   # The NTS providers this host actually points chrony at, described the way lib/nts-servers.nix
   # describes them. Intersected with that file rather than taken from it wholesale, so a host that
@@ -226,6 +231,23 @@ let
   ]
   ++ excludeArgs ++ resourceArgs ++ unitArgs ++ timerArgs;
 
+  # btrfs-progs' record of each filesystem's last scrub is 0600 root, and the collector is a
+  # DynamicUser. So root copies it into the unit's own runtime directory before each run.
+  #
+  # Not LoadCredential=, which exists for this: it needs the file's full path at evaluation, and
+  # that ends in the filesystem's UUID, which only the machine knows. Handing it the directory
+  # instead also takes the progress socket btrfs-progs leaves there, and that one is stale after a
+  # power cut in the middle of a scrub.
+  #
+  # The timestamps are kept because the file's mtime is itself a field: when the scrub ended.
+  scrubStatusRuntimeDir = "system-metrics";
+  copyScrubStatus = pkgs.writeShellScript "system-metrics-copy-scrub-status" ''
+    shopt -s nullglob
+    for status in /var/lib/btrfs/scrub.status.*; do
+      ${pkgs.coreutils}/bin/install -m 0444 --preserve-timestamps "$status" "$RUNTIME_DIRECTORY/"
+    done
+  '';
+
   # The DoH half runs on its own, much slower schedule, so it is its own invocation rather than
   # more flags on the one above.
   #
@@ -251,7 +273,8 @@ let
   # The same invocation the timer runs, on the operator's PATH. `system-metrics --dry-run`
   # prints the batch the next run would send without sending it, which on a headless box
   # reached over the iroh tunnel is the only way to ask "what does it think the disk looks
-  # like" without waiting for a tick. Built from collectArgs so the two cannot drift.
+  # like" without waiting for a tick. Built from collectArgs so the two cannot drift. It reads
+  # btrfs's scrub results where btrfs-progs keeps them, so those need sudo here.
   collectCommand = pkgs.writeShellApplication {
     name = "system-metrics";
     text = ''
@@ -409,7 +432,7 @@ in
       default = "/sys";
       description = ''
         Root of sysfs: where the zram devices, the block devices behind `system.drive`, the
-        filesystems' lifetime write and ext4 error counters, and the kernel's oops, warn and
+        btrfs filesystems' own counters, and the kernel's oops, warn and
         lockup counters of `system.host` are read.
       '';
     };
@@ -960,7 +983,15 @@ in
         Type = "oneshot";
         # The binary directly rather than collectCommand, so `systemctl cat` shows the flags
         # this run was configured with instead of an opaque wrapper path.
-        ExecStart = lib.escapeShellArgs ([ (lib.getExe cfg.package) ] ++ collectArgs);
+        ExecStart = lib.escapeShellArgs (
+          [ (lib.getExe cfg.package) ]
+          ++ collectArgs
+          ++ [ "--btrfs-scrub-dir" "/run/${scrubStatusRuntimeDir}" ]
+        );
+        # `+` for root, `-` because a copy that fails costs the scrub fields and must not cost the
+        # rest of the batch.
+        ExecStartPre = "-+${copyScrubStatus}";
+        RuntimeDirectory = scrubStatusRuntimeDir;
 
         # The collector needs no identity of its own and no state; the one privilege it does
         # need is membership of the receiver's group, which is what gates the socket.
