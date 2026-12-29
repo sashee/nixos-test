@@ -47,6 +47,21 @@
         * except when none of the requests answered, in which case treat it as a normal error and let the normal restart rule apply
     * don't publish a measurement for it
 
+### Weak-light probing
+
+* temporary, to find out how the responses change at dawn and dusk
+* active when the total PV power in the last valid measurement is below 50 W, or there is no valid measurement yet
+* runs between the normal measurements:
+    * sends `QMOD`, `QPIGS`, `QPIGS2`, `QPIWS` in a new random order each round
+    * waits 100 ms between commands
+    * stops 3 seconds before the next normal measurement
+    * a NAK, a timeout or a bad frame does not stop it
+* keeps the responses in memory, and writes them to the log as a single line (one journal entry), then clears them:
+    * right before each normal measurement
+    * before exiting because of an error
+* the line has every response with its sent and received times, including NAKs, timeouts and bad frames
+* the probes don't affect the published measurements or their link counters
+
 ### Measurements
 
 * the metrics are in the `inverter` namespace, so each measurement is `inverter.<name>` and sub measurements are `inverter.<name>.<sub>`
