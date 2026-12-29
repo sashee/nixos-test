@@ -13,5 +13,4 @@
 ### Backup
 
 * uses the [Restic-based backup system](../backups.md)
-* stops the service before the backup and starts it after
 

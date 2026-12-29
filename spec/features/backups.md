@@ -23,3 +23,17 @@
 * keep-weekly 4
 * keep-monthly 12
 
+### Snapshotting
+
+* at the start, it creates a read-only btrfs snapshot of the subvolume that contains the directories to back up
+    * if the directories span multiple subvolumes the backup fails
+    * the path is `/var/lib/restic-snapshots/<backup name>`
+        * only root and the backup has access to this directory
+    * if a snapshot already exists there then it is deleted first
+* the backup runs on the snapshot, not the original files
+* after the backup (succeeded or failed), the snapshot is deleted
+
+#### Auto-cleanup
+
+* at boot, all snapshots in `/var/lib/restic-snapshots` are deleted
+* normal backup must not be started while it runs
