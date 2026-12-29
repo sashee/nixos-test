@@ -51,7 +51,7 @@ nixpkgs.lib.nixos.runTest {
       networking.hostName = "backup-restore";
       virtualisation.memorySize = lib.mkDefault 2048;
       # media-store keeps 2 GiB free on the database's file system (hosts/rpi5), and refuses a
-      # write into it with 507 otherwise: the default 1 GiB disk could not take a single blob.
+      # write into it with 507 otherwise, so the disk has to be well over that.
       virtualisation.diskSize = 4096;
 
       # Stand-in for the deployed backend, append-only like it: restore must work against the

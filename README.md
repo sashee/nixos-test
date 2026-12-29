@@ -406,7 +406,8 @@ recover from one. Three units run in order, and a failure of one keeps the next 
 starting:
 
 - `restic-snapshots-cleanup`: once per boot, deletes everything in
-  `/var/lib/restic-snapshots`, which is what a power cut during a backup leaves behind.
+  `/var/lib/restic-snapshots`, which is what a power cut during a backup leaves behind. If
+  it fails, the next backup runs it again first.
 - `restic-snapshot-<name>`: deletes a leftover of its own, then snapshots the subvolume
   holding the backup paths to `/var/lib/restic-snapshots/<name>`. It is stopped, and the
   snapshot deleted, when the backup ends, however it ends.
