@@ -172,9 +172,10 @@ pub fn parse_zram_mem_used_total(mm_stat: &str) -> Option<u64> {
     mm_stat.split_whitespace().nth(2)?.parse().ok()
 }
 
-/// A named `/proc/vmstat` counter. Cumulative since boot, so a consumer reads it as a delta
-/// between two rows rather than as a level.
-pub fn parse_vmstat_counter(text: &str, name: &str) -> Option<u64> {
+/// A counter from a file of `name value` lines: `/proc/vmstat`, and btrfs's `error_stats` and
+/// `commit_stats`. All cumulative, so a consumer reads one as a delta between two rows rather than
+/// as a level.
+pub fn parse_named_counter(text: &str, name: &str) -> Option<u64> {
     text.lines()
         .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
 }
@@ -267,6 +268,52 @@ pub fn usage(path: &Path) -> std::io::Result<Usage> {
         free: stat.f_bfree * unit,
         available: stat.f_bavail * unit,
     })
+}
+
+/// Whether a btrfs mount's `f_fsid` belongs to the filesystem with this UUID, on whichever
+/// subvolume the mount shows.
+///
+/// btrfs folds the UUID's four 32-bit words into two and mixes the subvolume's id into the second
+/// (`btrfs_statfs`), so every subvolume of one filesystem reports a different `f_fsid`. The first
+/// word is the UUID's alone and has to match; what is left of the second is the subvolume id,
+/// which is 5 for the top level and at least 256 for the rest.
+///
+/// This and not the mount's source or its `st_dev`: the source can be a `/dev/mapper` name or a
+/// `/dev/disk/by-*` link, which this unit's private `/dev` cannot resolve, and btrfs's `st_dev` is
+/// an anonymous device that no `/sys/dev/block` entry names. The ioctl that returns the UUID
+/// directly would need `unsafe`.
+pub fn btrfs_fsid_matches(uuid: &str, f_fsid: u64) -> bool {
+    let digits: String = uuid.chars().filter(|&c| c != '-').collect();
+    let words: Option<Vec<u32>> = (0..4)
+        .map(|i| u32::from_str_radix(digits.get(i * 8..i * 8 + 8)?, 16).ok())
+        .collect();
+    let Some([a, b, c, d]) = words.as_deref().filter(|_| digits.len() == 32) else {
+        return false;
+    };
+    let subvolume = (f_fsid >> 32) as u32 ^ b ^ d;
+    f_fsid as u32 == a ^ c && (subvolume == 5 || subvolume >= 256)
+}
+
+/// One counter out of btrfs-progs' scrub status file, summed over the filesystem's devices.
+///
+/// The file is a version line and then one line per device, `<uuid>:<devid>|name:value|...`. It
+/// describes the last scrub, including one that is still running or was cancelled: progs rewrites
+/// it every few seconds with what that scrub has counted so far.
+///
+/// `None` unless every device's line has the counter, since a partial sum would read as a real one.
+pub fn parse_scrub_counter(text: &str, uuid: &str, name: &str) -> Option<u64> {
+    let counts: Vec<u64> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix(uuid)?.strip_prefix(':'))
+        .map(|device| {
+            device
+                .split('|')
+                .filter_map(|field| field.split_once(':'))
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value.parse().ok())
+        })
+        .collect::<Option<_>>()?;
+    (!counts.is_empty()).then(|| counts.iter().sum())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -438,13 +485,13 @@ SwapFree:        8388604 kB
     }
 
     #[test]
-    fn vmstat_counter_matches_the_whole_name() {
+    fn named_counter_matches_the_whole_name() {
         let text = "nr_free_pages 1000\noom_kill 7\npgmajfault 29553\n";
-        assert_eq!(parse_vmstat_counter(text, "oom_kill"), Some(7));
-        assert_eq!(parse_vmstat_counter(text, "pgmajfault"), Some(29553));
+        assert_eq!(parse_named_counter(text, "oom_kill"), Some(7));
+        assert_eq!(parse_named_counter(text, "pgmajfault"), Some(29553));
         // A prefix of another counter's name must not match it.
-        assert_eq!(parse_vmstat_counter(text, "oom"), None);
-        assert_eq!(parse_vmstat_counter(text, "nr_free"), None);
+        assert_eq!(parse_named_counter(text, "oom"), None);
+        assert_eq!(parse_named_counter(text, "nr_free"), None);
     }
 
     fn excludes() -> Vec<String> {
@@ -486,6 +533,57 @@ nixstore /nix/store 9p ro,trans=virtio 0 0
     fn mount_fields_are_octal_unescaped() {
         let mounts = parse_mounts("/dev/sdc1 /mnt/My\\040Disk ext4 rw 0 0\n", &excludes());
         assert_eq!(mounts[0].mountpoint, "/mnt/My Disk");
+    }
+
+    /// The Pi's own root: its UUID, and the `f_fsid` of its subvolumes 256 (`/`), 258 (`/nix`),
+    /// 259 (`/home`) and 257 (`/swap`). `stat -f` prints the kernel's two words first-to-last,
+    /// where `statvfs` puts the first one in the low half.
+    #[test]
+    fn every_subvolume_of_a_btrfs_matches_its_uuid() {
+        let uuid = "aeb133da-7cd5-886b-8c01-349a3d792850";
+        for printed in [0x22b00740_41aca13b_u64, 0x22b00740_41aca139, 0x22b00740_41aca138, 0x22b00740_41aca13a] {
+            assert!(btrfs_fsid_matches(uuid, printed.rotate_left(32)), "{printed:x}");
+        }
+        // The top level, id 5.
+        assert!(btrfs_fsid_matches(uuid, 0x22b00740_41aca03e_u64.rotate_left(32)));
+    }
+
+    #[test]
+    fn another_filesystem_does_not_match_the_uuid() {
+        let uuid = "aeb133da-7cd5-886b-8c01-349a3d792850";
+        // One bit off in the word that is the UUID's alone.
+        assert!(!btrfs_fsid_matches(uuid, 0x22b00741_41aca13b_u64.rotate_left(32)));
+        // The right first word, but a remainder that is no subvolume id.
+        assert!(!btrfs_fsid_matches(uuid, 0x22b00740_41aca03b_u64.rotate_left(32)));
+        assert!(!btrfs_fsid_matches(uuid, 0));
+        // `/sys/fs/btrfs` holds more than filesystems.
+        assert!(!btrfs_fsid_matches("features", 0x22b00740_41aca13b_u64.rotate_left(32)));
+        assert!(!btrfs_fsid_matches("", 0));
+    }
+
+    const SCRUB_STATUS: &str = "scrub status:1\n\
+        aeb133da-7cd5-886b-8c01-349a3d792850:1|data_extents_scrubbed:198485|csum_errors:2|super_errors:1|uncorrectable_errors:2|corrected_errors:0|canceled:0|finished:1\n\
+        aeb133da-7cd5-886b-8c01-349a3d792850:2|data_extents_scrubbed:198485|csum_errors:4|super_errors:0|uncorrectable_errors:1|corrected_errors:3|canceled:0|finished:1\n";
+
+    #[test]
+    fn scrub_counters_are_summed_over_the_devices() {
+        let count = |name| parse_scrub_counter(SCRUB_STATUS, "aeb133da-7cd5-886b-8c01-349a3d792850", name);
+        assert_eq!(count("uncorrectable_errors"), Some(3));
+        assert_eq!(count("corrected_errors"), Some(3));
+        assert_eq!(count("super_errors"), Some(1));
+        // Whole names only.
+        assert_eq!(count("errors"), None);
+    }
+
+    /// None of these is "no errors": a zero would read as a clean scrub.
+    #[test]
+    fn a_scrub_counter_that_cannot_be_read_is_unknown_rather_than_zero() {
+        let uuid = "aeb133da-7cd5-886b-8c01-349a3d792850";
+        assert_eq!(parse_scrub_counter("scrub status:1\n", uuid, "super_errors"), None);
+        assert_eq!(parse_scrub_counter(SCRUB_STATUS, "4c5b1e0e-0000-4000-8000-000000000000", "super_errors"), None);
+        // The second device's line is cut short, so the sum is not the filesystem's.
+        let cut = format!("scrub status:1\n{uuid}:1|super_errors:1|finished:1\n{uuid}:2|csum_err");
+        assert_eq!(parse_scrub_counter(&cut, uuid, "super_errors"), None);
     }
 
     #[test]

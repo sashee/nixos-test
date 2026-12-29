@@ -464,7 +464,8 @@ forget --prune` fails on an append-only repository; otherwise that failure fails
 unit once the check has run.
 
 `modules/monitoring.nix` runs daily health checks — SMART disk status, restic
-backup age, local disk-space usage, NixOS system-generation count,
+backup age, local disk-space usage, uncorrectable errors in the last btrfs scrub,
+NixOS system-generation count,
 auto-upgrade age, nix-gc age, and iroh-ssh health (the tunnel service is
 running and the failsafe has not opened firewall port 22 — a missing
 credential also fails this check on purpose: broken remote management is
@@ -560,8 +561,11 @@ so one query can serve a whole fleet later. The wire format only speaks binary
 OTLP protobuf and requires a non-empty `LogRecord.event_name` per record, so the
 producer is a small Rust binary in `packages/system-metrics` built on
 `opentelemetry-proto`, the crate the receiver decodes with, rather than a shell
-script. It runs under `DynamicUser` whose only privilege is membership of the
-collector's group, and `RestrictAddressFamilies = [ "AF_UNIX" ]` makes "this
+script. A btrfs filesystem gets one more record, `system.filesystem.btrfs`: its device
+error counters, how much is still unallocated, commit times, and the last scrub's
+result. It runs under `DynamicUser` whose only privilege is membership of the
+collector's group (btrfs-progs' scrub results are readable by root only, so an
+`ExecStartPre` copies them in), and `RestrictAddressFamilies = [ "AF_UNIX" ]` makes "this
 never talks to the network" a kernel guarantee on the producer side too. Two
 behaviours worth knowing: a **collector** that is down makes the unit fail rather
 than skip, since a silently-green unit that stopped measuring is the failure mode

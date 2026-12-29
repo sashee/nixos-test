@@ -157,6 +157,8 @@ nixpkgs.lib.nixos.runTest {
       # to whatever nix-gc happens to be scheduled for would make it a test of another feature.
       timers = [ "test-scheduled.timer" "test-boot-only.timer" "test-monotonic.timer" ];
     };
+    # The deployed roots are btrfs, this node's is QEMU's ext4: the btrfs subtests make their own.
+    environment.systemPackages = [ pkgs.btrfs-progs ];
     environment.etc."fixture-flake.lock".text = builtins.toJSON {
       nodes.common = {
         locked = {
@@ -743,16 +745,9 @@ nixpkgs.lib.nixos.runTest {
             "rcu_stall_count",
         }, host
 
-        # The same for the filesystems: the error counters are ext4's, and every other filesystem
-        # still carries the keys, as nulls.
         for m in measurements:
-            if m["type"] != "system.filesystem":
-                continue
-            body = m["body"]
-            assert {"errors_count", "last_error_seconds_ago", "warning_count"} <= set(body), m
-            if m["attributes"]["record.attributes.fstype"] != "ext4":
-                assert body["errors_count"] is None and body["warning_count"] is None, m
-                assert body["last_error_seconds_ago"] is None, m
+            if m["type"] == "system.filesystem":
+                assert set(m["body"]) == {"total_bytes", "free_bytes", "available_bytes"}, m
 
     with subtest("the deployed source revision is read out of the flake lock"):
         host = bodies(measurements, "system.host")[0]
@@ -1046,18 +1041,138 @@ nixpkgs.lib.nixos.runTest {
         assert nvme["body"]["device"] in {"vdb", "vdc"}, nvme
         assert nvme["body"]["reads"] is not None, nvme
 
-    with subtest("the root filesystem reports its own lifetime writes"):
-        # ext4's count, found through the mountpoint's device number: the unit's /dev is private,
-        # so the /proc/mounts source would not resolve.
-        lifetime = roots[0]["body"]["lifetime_written_bytes"]
-        assert lifetime is not None and lifetime > 0, roots[0]
-        assert lifetime % 1024 == 0, roots[0]
+    # The deployed roots are btrfs, with / and /nix/store on different subvolumes. Loop rather than
+    # another virtio disk, so system.drive's device set stays as the drive subtests count it.
+    BTRFS = "/mnt/btrfs"
+    FS_TYPES = "type=system.filesystem&type=system.filesystem.btrfs&limit=200"
 
-        # The same directory carries ext4's error counters: read, and on a healthy root, clean.
-        # A last_error_time of 0 means "never", so there is no age to report.
-        assert roots[0]["body"]["errors_count"] == 0, roots[0]
-        assert roots[0]["body"]["last_error_seconds_ago"] is None, roots[0]
-        assert roots[0]["body"]["warning_count"] == 0, roots[0]
+
+    def btrfs_records(batch):
+        """The two bodies the batch carries for the btrfs: statvfs's and btrfs's own."""
+        usage = [
+            m for m in batch
+            if m["type"] == "system.filesystem"
+            and m["attributes"]["record.attributes.fstype"] == "btrfs"
+        ]
+        own = [m for m in batch if m["type"] == "system.filesystem.btrfs"]
+        assert len(usage) == 1 and len(own) == 1, (usage, own)
+        assert usage[0]["attributes"]["record.attributes.mountpoint"] == BTRFS, usage
+        assert own[0]["attributes"]["record.attributes.mountpoint"] == BTRFS, own
+        assert own[0]["attributes"]["record.attributes.uuid"] == btrfs_uuid, own
+        return usage[0]["body"], own[0]["body"]
+
+
+    def btrfs_kernel_figures():
+        """The record's fields that are the kernel's, read from where the spec says they are."""
+        raw = machine.succeed(
+            f"cd /sys/fs/btrfs/{btrfs_uuid} && cat devinfo/1/error_stats commit_stats && "
+            "for f in data/total_bytes data/bytes_used metadata/total_bytes metadata/bytes_used; "
+            "do echo $f $(cat allocation/$f); done"
+        )
+        figures = {k: int(v) for k, v in (line.split() for line in raw.splitlines())}
+        renamed = {
+            "data/total_bytes": "data_total_bytes",
+            "data/bytes_used": "data_used_bytes",
+            "metadata/total_bytes": "metadata_total_bytes",
+            "metadata/bytes_used": "metadata_used_bytes",
+        }
+        unreported = {"cur_commit_ms", "last_commit_ms"}
+        return {renamed.get(k, k): v for k, v in figures.items() if k not in unreported}
+
+
+    with subtest("a btrfs is one filesystem, however many of its subvolumes are mounted"):
+        machine.succeed(
+            "truncate -s 512M /root/btrfs.img",
+            "mkfs.btrfs --quiet /root/btrfs.img",
+            f"mkdir -p {BTRFS} {BTRFS}-sub",
+        )
+        btrfs_loop = machine.succeed("losetup --find --show /root/btrfs.img").strip()
+        machine.succeed(
+            f"mount {btrfs_loop} {BTRFS}",
+            f"btrfs subvolume create {BTRFS}/sub",
+            f"mount -o subvol=sub {btrfs_loop} {BTRFS}-sub",
+            f"seq -f 'system-metrics-btrfs-victim %06g' 1 2000 > {BTRFS}/victim",
+            "sync",
+        )
+        btrfs_uuid = machine.succeed(f"findmnt -no UUID {BTRFS}").strip()
+        # What makes this a case of its own: f_fsid does not tell that these are the same disk.
+        fsids = machine.succeed(f"stat -f -c %i {BTRFS} {BTRFS}-sub").split()
+        assert len(set(fsids)) == 2, fsids
+
+        before = btrfs_kernel_figures()
+        usage, own = btrfs_records(collect_batch(FS_TYPES))
+        after = btrfs_kernel_figures()
+
+    with subtest("the btrfs record carries the kernel's figures"):
+        scrub_fields = {
+            "last_scrub_seconds_ago",
+            "scrub_uncorrectable_errors",
+            "scrub_corrected_errors",
+            "scrub_super_errors",
+        }
+        assert set(own) == set(before) | scrub_fields | {"unallocated_bytes"}, own
+        for key in before:
+            assert before[key] <= own[key] <= after[key], (key, before, own, after)
+        assert own["data_used_bytes"] > 0 and own["metadata_used_bytes"] > 0, own
+        # btrfs-progs works this one out itself, from the devices rather than from statvfs.
+        unallocated = machine.succeed(
+            f"btrfs filesystem usage -b {BTRFS} | awk '/Device unallocated:/ {{ print $3 }}'"
+        )
+        assert own["unallocated_bytes"] == int(unallocated), (own, unallocated)
+        # Never scrubbed, which is not the same as scrubbed and clean.
+        assert all(own[key] is None for key in scrub_fields), own
+
+    with subtest("what a scrub finds is reported, including what the error counters leave out"):
+        # Damage under the mounted filesystem, in the loop device's file: one byte of a data block,
+        # and the second superblock copy, which btrfs keeps at 64 MiB. The superblock goes last and
+        # right before the scrub, since any commit in between would write it anew.
+        offset = int(machine.succeed(
+            "grep -obUa 'system-metrics-btrfs-victim 000001' /root/btrfs.img"
+        ).split(":")[0])
+        machine.succeed(
+            f"printf X | dd of=/root/btrfs.img bs=1 seek={offset} conv=notrunc status=none",
+            "echo 3 > /proc/sys/vm/drop_caches",
+        )
+        machine.fail(f"cat {BTRFS}/victim > /dev/null")
+        rc, out = machine.execute(
+            "sync && dd if=/dev/zero of=/root/btrfs.img bs=4096 seek=16384 count=1 conv=notrunc status=none"
+            f" && btrfs scrub start -B {BTRFS} 2>&1"
+        )
+        assert rc == 3, (rc, out)
+
+        status_file = f"/var/lib/btrfs/scrub.status.{btrfs_uuid}"
+        # Root's alone, so what the sandboxed producer reports of it came through the unit's copy.
+        assert machine.succeed(f"stat -c '%U %a' {status_file}").strip() == "root 600"
+        ended = int(machine.succeed(f"stat -c %Y {status_file}"))
+        result = {
+            k: int(v) for k, v in (
+                field.split(":", 1)
+                for field in machine.succeed(f"tail -n1 {status_file}").strip().split("|")[1:]
+            )
+        }
+        assert result["uncorrectable_errors"] >= 1 and result["super_errors"] == 1, result
+
+        now_before = unix_seconds(machine)
+        _, own = btrfs_records(collect_batch(FS_TYPES))
+        now_after = unix_seconds(machine)
+        assert own["scrub_uncorrectable_errors"] == result["uncorrectable_errors"], (own, result)
+        assert own["scrub_corrected_errors"] == result["corrected_errors"], (own, result)
+        assert own["scrub_super_errors"] == 1, (own, result)
+        assert now_before - ended - 1 <= own["last_scrub_seconds_ago"] <= now_after - ended + 1, (
+            now_before, ended, own, now_after
+        )
+        # The data block is in the device's counters too, and the superblock in none of them.
+        errors = ["write_errs", "read_errs", "flush_errs", "corruption_errs", "generation_errs"]
+        figures = btrfs_kernel_figures()
+        assert {key: own[key] for key in errors} == {key: figures[key] for key in errors}, (own, figures)
+        assert own["corruption_errs"] >= 1, own
+        assert all(own[key] == 0 for key in errors if key != "corruption_errs"), own
+
+        # The copy lives only as long as the run.
+        machine.succeed("test ! -e /run/system-metrics")
+        machine.succeed(
+            f"umount {BTRFS}-sub {BTRFS}", f"losetup --detach {btrfs_loop}", "rm /root/btrfs.img"
+        )
 
     with subtest("the host record carries the kernel's clock, stall totals and health counters"):
         # Each value is bracketed by a read of its source just before and just after the run. That
@@ -1114,7 +1229,7 @@ nixpkgs.lib.nixos.runTest {
     # than another virtio disk, so system.drive's device set stays as the drive subtests count it.
     ERRFS = "/mnt/ext4-errors"
 
-    with subtest("a real ext4 error moves the filesystem's error counters and the kernel's"):
+    with subtest("a kernel warning moves the host's warning counter and its taint"):
         # errors=continue keeps the filesystem writable after the error, which the hung-task
         # subtest below needs. warn_on_error makes ext4 WARN on it: a genuine kernel warning, the
         # only way this file can move warn_count and the W taint.
@@ -1127,39 +1242,10 @@ nixpkgs.lib.nixos.runTest {
         machine.succeed(f"mount -o errors=continue,warn_on_error {loop} {ERRFS}")
         errfs_sysfs = f"/sys/fs/ext4/{loop.removeprefix('/dev/')}"
 
-        def errfs(batch):
-            found = by_attr(batch, "system.filesystem", "mountpoint", ERRFS)
-            assert len(found) == 1, f"{ERRFS} was not reported exactly once: {found}"
-            return found[0]["body"]
-
-        # Found through the mountpoint's device number, so a loop device works like the SD card's
-        # partition and the dm-0 under LUKS do.
-        clean = errfs(collect_batch("type=system.filesystem&limit=200"))
-        assert clean["errors_count"] == 0, clean
-        assert clean["last_error_seconds_ago"] is None, clean
-        assert clean["warning_count"] == 0, clean
-
         warn_before = kernel_number(KERNEL_COUNTERS["warn_count"])
         taint_before = kernel_number(TAINTED)
         # ext4's own test hook: the same ext4_error() path a corrupt block takes.
         machine.succeed(f"echo 'system-metrics test error' > {errfs_sysfs}/trigger_fs_error")
-        # With errors=continue, ext4 writes the error into the superblock from a workqueue, so the
-        # count appears shortly after the write rather than on its return.
-        machine.wait_until_succeeds(f"test $(cat {errfs_sysfs}/errors_count) -eq 1", timeout=60)
-        error_time = int(machine.succeed(f"cat {errfs_sysfs}/last_error_time"))
-
-        now_before = unix_seconds(machine)
-        errored = errfs(collect_batch("type=system.filesystem&limit=200"))
-        now_after = unix_seconds(machine)
-        assert errored["errors_count"] == 1, errored
-        # Wall-clock now minus the superblock's last_error_time, taken during the run.
-        assert now_before - error_time <= errored["last_error_seconds_ago"] <= now_after + 1 - error_time, (
-            now_before, error_time, errored, now_after
-        )
-        # Not something this file can move (an ext4 warning has no test hook), but it is read:
-        # the value the kernel holds now, not a null.
-        assert errored["warning_count"] == kernel_number(f"{errfs_sysfs}/warning_count"), errored
-
         host = host_batch()
         assert warn_before < host["warn_count"] <= kernel_number(KERNEL_COUNTERS["warn_count"]), (
             warn_before, host
