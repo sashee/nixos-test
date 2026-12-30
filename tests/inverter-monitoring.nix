@@ -146,6 +146,7 @@ nixpkgs.lib.nixos.runTest {
   testScript = (import ../lib/test-mp-auth.nix) + ''
     import json
     import os
+    import re
     import socket
     import threading
     import time
@@ -184,13 +185,17 @@ nixpkgs.lib.nixos.runTest {
         return body + bytes([escape(crc >> 8), escape(crc & 0xFF)]) + b"\r"
 
 
-    def qpigs(battery="54.20", load="012"):
+    def qpigs(battery="54.20", load="012", pv1="01819"):
         text = (
             "000.0 00.0 226.7 50.0 0997 0825 %s 429 %s 041 080 0062 "
-            "09.2 196.4 00.00 00000 00010110 00 00 01819 010" % (load, battery)
+            "09.2 196.4 00.00 00000 00010110 00 00 %s 010" % (load, battery, pv1)
         )
         assert len(text) == 106, f"the fixture must stay 106 bytes, got {len(text)}"
         return text.encode()
+
+
+    def qpigs2(pv2="01156"):
+        return f"05.4 212.5 {pv2} ".encode()
 
 
     def zeroed(payload):
@@ -205,6 +210,7 @@ nixpkgs.lib.nixos.runTest {
     # back, and nothing else about it is interesting.
     state = {
         "qpigs": qpigs(),
+        "qpigs2": qpigs2(),
         "qpiws": CLEAR,
         "mode": b"B",
         # The identity is a switch too, because "read once at connect" and "re-read on the
@@ -261,7 +267,7 @@ nixpkgs.lib.nixos.runTest {
                     built = bytes(built)
                 return built
             if command == b"QPIGS2":
-                return frame(b"NAK") if state["nak_qpigs2"] else frame(b"05.4 212.5 01156 ")
+                return frame(b"NAK") if state["nak_qpigs2"] else frame(state["qpigs2"])
             if command == b"QPIWS":
                 return frame(state["qpiws"])
         return None
@@ -437,6 +443,31 @@ nixpkgs.lib.nixos.runTest {
             f"--after-cursor '{cursor}' | grep -qF '{text}'",
             timeout=120,
         )
+
+
+    def probe_lines(cursor):
+        """The weak-light probe entries after `cursor`: when each started, and its answers.
+
+        One tuple per journal entry -- `-o cat` prints an entry as one line -- of the start in
+        unix seconds and a list of (command, sent, answered, answer), times in milliseconds.
+        """
+        lines = machine.succeed(
+            "journalctl -u inverter-monitoring.service --no-pager -o cat "
+            f"--after-cursor '{cursor}' | sed -n 's/^.*weak-light probes started at //p'"
+        ).splitlines()
+
+        def parsed(answer):
+            match = re.fullmatch(
+                r"(\w+) sent \+(\d+)ms (?:received|no answer by) \+(\d+)ms (.*)", answer
+            )
+            assert match, f"unreadable probe: {answer!r}"
+            command, sent, answered, rest = match.groups()
+            return command, int(sent), int(answered), rest
+
+        return [
+            (float(started), [parsed(answer) for answer in answers.split("; ")])
+            for started, answers in (line.split(": ", 1) for line in lines)
+        ]
 
 
     def assert_no_partial_records():
@@ -831,6 +862,81 @@ nixpkgs.lib.nixos.runTest {
             state["zero_second_qpigs"] = False
             state["power_on_second_qmod"] = False
         retry(lambda _: len(statuses()) > settled)
+        assert_no_partial_records()
+
+    # Temporary, like the feature: see packages/inverter-monitoring/src/weak_light.rs. The odd
+    # answers -- timeouts, bad frames, a port lost halfway -- are covered by its unit tests; what
+    # needs the real unit is the journal, the cadence and the link counters.
+    with subtest("weak light fills the time between cycles with probes, one log entry per gap"):
+        sunny = machine.succeed("journalctl -u inverter-monitoring.service --no-pager")
+        assert "weak-light" not in sunny, f"probed in full sun: {sunny}"
+
+        before_restarts = restarts()
+        naks = latest()["body"]["link_unsupported_commands"]
+        cursor = journal_cursor()
+        with lock:
+            # 49 W over the two strings, one under the threshold.
+            state["qpigs"] = qpigs(pv1="00020")
+            state["qpigs2"] = qpigs2(pv2="00029")
+        wait_for_log(cursor, "weak-light probes started at")
+
+        # The cycles are invalid from here on, so what keeps the probing up is the last VALID one.
+        with lock:
+            state["nak_qpigs2"] = True
+        nak_cursor = journal_cursor()
+        retry(lambda _: sum(
+            any(answer == "NAK" for _, _, _, answer in probes)
+            for _, probes in probe_lines(nak_cursor)
+        ) >= 3)
+        with lock:
+            state["nak_qpigs2"] = False
+
+        # The counters moved by the cycles' own NAKs. Read off a record from after them all: only
+        # a valid cycle is published, and there is none while QPIGS2 is refused.
+        retry(lambda _: latest()["body"]["link_unsupported_commands"] > naks)
+        published = latest()["body"]
+        assert published["pv1_charging_power_watts"] == 20, published
+        assert published["pv2_charging_power_watts"] == 29, published
+        invalid = journal_since(cursor).count("invalid cycle started at")
+        lines = probe_lines(cursor)
+        answers = [probe for _, probes in lines for probe in probes]
+        probe_naks = sum(answer == "NAK" for _, _, _, answer in answers)
+        assert invalid > 0 and probe_naks > 0, (invalid, probe_naks)
+        assert published["link_unsupported_commands"] == naks + invalid, (
+            f"{naks} -> {published['link_unsupported_commands']} NAKs over {invalid} invalid "
+            f"cycles and {probe_naks} NAKed probes"
+        )
+
+        # Rounds of all four live commands, not always in the same order, with their answers.
+        rounds = [
+            tuple(command for command, _, _, _ in probes[at:at + 4])
+            for _, probes in lines
+            for at in range(0, len(probes) - 3, 4)
+        ]
+        assert rounds, f"no gap was long enough for a whole round: {lines}"
+        for commands in rounds:
+            assert set(commands) == {"QMOD", "QPIGS", "QPIGS2", "QPIWS"}, commands
+        assert len(set(rounds)) > 1, f"{len(rounds)} rounds, all in the order {rounds[0]}"
+        assert ("QMOD", '"B"') in {(command, answer) for command, _, _, answer in answers}
+
+        # 100 ms between commands, none in the last 3 seconds before a cycle, and one entry for
+        # the whole gap. A gap is under two seconds here, so two in one would start that close.
+        for _, probes in lines:
+            times = [(sent, answered) for _, sent, answered, _ in probes]
+            assert all(after[0] - before[1] >= 99 for before, after in zip(times, times[1:])), times
+            assert times[-1][0] < (INTERVAL - 3) * 1000, times
+        starts = [started for started, _ in lines]
+        assert all(after - before > INTERVAL / 2 for before, after in zip(starts, starts[1:])), starts
+
+        # And it ends with the first valid cycle that has the sun back in it.
+        with lock:
+            state["qpigs"] = qpigs()
+            state["qpigs2"] = qpigs2()
+        retry(lambda _: latest()["body"]["pv1_charging_power_watts"] == 1819)
+        cursor = journal_cursor()
+        machine.sleep(2 * INTERVAL + 2)
+        assert probe_lines(cursor) == [], "still probing in full sun"
+        assert restarts() == before_restarts, "the service restarted over the probing"
         assert_no_partial_records()
 
     # The identity is read at connect, but not ONLY at connect: protocol.md says these answers

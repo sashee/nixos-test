@@ -142,7 +142,7 @@ pub fn order(candidates: Vec<Candidate>, remembered: Option<&str>, seed: u64) ->
 
 /// Fisher-Yates over a xorshift64* stream. A whole rand crate for one shuffle of a list that is
 /// almost always two elements long would be a dependency this producer has to keep in step.
-fn shuffle(mut items: Vec<Candidate>, seed: u64) -> Vec<Candidate> {
+pub fn shuffle<T>(mut items: Vec<T>, seed: u64) -> Vec<T> {
     let mut state = seed | 1;
     let mut next = move || {
         state ^= state << 13;
