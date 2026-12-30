@@ -28,6 +28,9 @@
 //! without this a yanked-then-replaced cable would leave the process polling a dead line
 //! forever. Every night ends this way too: the unit's controller runs on PV, and at dusk it simply
 //! stops answering.
+//!
+//! Between the cycles the line is idle, except while PV is weak: see [`weak_light`], which is
+//! temporary.
 
 mod crc;
 mod discover;
@@ -37,6 +40,7 @@ mod port;
 mod protocol;
 mod record;
 mod uds;
+mod weak_light;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -436,34 +440,38 @@ fn label(exchanges: &[Exchange], index: usize) -> String {
 /// Timings are milliseconds from the start of the cycle; the start itself is wall-clock, so a
 /// block can be lined up against the records either side of it.
 fn describe_invalid(polled: &Polled, problems: &[String]) -> Vec<String> {
-    let started = polled
-        .started_at
-        .duration_since(UNIX_EPOCH)
-        .map(|at| format!("{}.{:03}", at.as_secs(), at.subsec_millis()))
-        .unwrap_or_else(|_| "before the unix epoch".to_owned());
     let header = format!(
-        "invalid cycle started at {started}, not published: {}",
+        "invalid cycle started at {}, not published: {}",
+        unix_seconds(polled.started_at),
         problems.join("; ")
     );
     let lines = polled.exchanges.iter().enumerate().map(|(index, exchange)| {
-        let name = label(&polled.exchanges, index);
-        let sent = exchange.sent.as_millis();
-        let at = exchange.received.as_millis();
-        match &exchange.answer {
-            Answer::Payload(payload) => {
-                format!("  {name:<8} sent +{sent}ms received +{at}ms {}", render(payload))
-            }
-            Answer::Nak => format!("  {name:<8} sent +{sent}ms received +{at}ms NAK"),
-            Answer::TimedOut(after) => {
-                format!("  {name:<8} sent +{sent}ms no answer by +{at}ms (timed out after {after:?})")
-            }
-            Answer::BadFrame { frame, error } => format!(
-                "  {name:<8} sent +{sent}ms received +{at}ms bad frame ({error}): {}",
-                hex(frame)
-            ),
-        }
+        format!("  {:<8} {}", label(&polled.exchanges, index), describe_answer(exchange))
     });
     std::iter::once(header).chain(lines).collect()
+}
+
+/// When a command was sent, when its answer came, and what the answer was.
+fn describe_answer(exchange: &Exchange) -> String {
+    let sent = exchange.sent.as_millis();
+    let at = exchange.received.as_millis();
+    match &exchange.answer {
+        Answer::Payload(payload) => format!("sent +{sent}ms received +{at}ms {}", render(payload)),
+        Answer::Nak => format!("sent +{sent}ms received +{at}ms NAK"),
+        Answer::TimedOut(after) => {
+            format!("sent +{sent}ms no answer by +{at}ms (timed out after {after:?})")
+        }
+        Answer::BadFrame { frame, error } => {
+            format!("sent +{sent}ms received +{at}ms bad frame ({error}): {}", hex(frame))
+        }
+    }
+}
+
+/// A wall-clock time as unix seconds, to the millisecond.
+fn unix_seconds(at: SystemTime) -> String {
+    at.duration_since(UNIX_EPOCH)
+        .map(|at| format!("{}.{:03}", at.as_secs(), at.subsec_millis()))
+        .unwrap_or_else(|_| "before the unix epoch".to_owned())
 }
 
 /// A payload as text when it is text, and as hex when it is not -- the case worth seeing exactly.
@@ -606,8 +614,8 @@ fn connect(options: &Options) -> Result<(SerialPort, Candidate, String), String>
     Err("no inverter found on any USB serial device".to_owned())
 }
 
-/// Seed for the candidate shuffle. The clock is the only entropy this process needs and the only
-/// one it can get without a dependency; a collision just means two boots probe in the same order.
+/// Seed for a shuffle. The clock is the only entropy this process needs and the only one it can
+/// get without a dependency; a collision just means two boots probe in the same order.
 fn shuffle_seed() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1)
 }
@@ -702,6 +710,7 @@ fn run(options: Options) -> Result<(), String> {
 
     let mut last_static = Instant::now();
     let started = Instant::now();
+    let mut last_valid_pv_watts = None;
 
     for tick in 0u64.. {
         let polled = poll(&mut transport, options.response_timeout)?;
@@ -714,6 +723,7 @@ fn run(options: Options) -> Result<(), String> {
             let mut records = vec![record::status_record(&cycle)];
             records.extend(record::flag_records(&cycle));
             publish(&options, &resource_attributes(&options, &session), &records);
+            last_valid_pv_watts = weak_light::pv_watts(&cycle);
         } else {
             for line in describe_invalid(&polled, &assessment.problems) {
                 eprintln!("inverter-monitoring: {line}");
@@ -742,6 +752,17 @@ fn run(options: Options) -> Result<(), String> {
         // cycle itself takes about 1.5 seconds of wire time, which a plain sleep would add to
         // every interval until the samples had drifted a minute off the hour.
         let next = started + options.interval * (tick as u32 + 1);
+
+        // Logged before the outcome is looked at: if the port was lost, this is the last chance to.
+        if weak_light::active(last_valid_pv_watts) {
+            let (probes, outcome) =
+                weak_light::run(&mut transport, options.response_timeout, next);
+            if let Some(line) = weak_light::describe(&probes) {
+                eprintln!("inverter-monitoring: {line}");
+            }
+            outcome?;
+        }
+
         if let Some(remaining) = next.checked_duration_since(Instant::now()) {
             std::thread::sleep(remaining);
         }
