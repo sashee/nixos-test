@@ -89,7 +89,9 @@
 ## Auto upgrade
 
 * [](./features/auto-upgrade.md)
-* reboot if the new boot target is different from the booted system
+* if the new boot target is different from the booted system:
+    * [check the boot partition](./features/system/checking-boot-partition.md)
+    * if it is valid => reboot
 
 ## Auto GC
 

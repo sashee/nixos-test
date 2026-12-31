@@ -154,6 +154,13 @@ for every physical block device: whole disks under /sys/block with a `device` li
     * port_22_open
     * last_engaged_seconds_ago: /var/lib/iroh-ssh-failsafe/last-engaged
 
+#### boot_partition_check
+
+runs every 6 hours
+
+* body:
+    * boot_partition_valid: result of [check the boot partition](../system/checking-boot-partition.md)
+
 #### sensor
 
 for each /sys/class/hwmon/hwmon*/<prefix><num>_input and <prefix><num>_<threshold>_alarm and <prefix><num>_alarm
