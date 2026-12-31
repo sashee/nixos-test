@@ -46,3 +46,18 @@
     * if the times received do not agree within tolerance => error
     * if the current system time is within the validity times of all TLS certificates used for the verification => finish with success
     * otherwise => sets the system time to the received timestamp
+
+### Checking the FAT partition
+
+* whenever the FAT partition needs to be changed, the process described here shall be used
+
+* `fsck.fat -n` on the partition
+    * exits with error => failed
+* TODO: read FAT boot sector and backup boot sector, check if they are the same
+* TODO: check GPT partition and MBR
+* if the FAT partition declares the full file list
+    * `mdir -a`: check that only the required files are present
+    * if there are other files => failed
+* `mcopy` and calculate the correct hash
+    * if a hash does match or the file can't be read => failed
+
