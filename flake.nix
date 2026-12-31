@@ -214,6 +214,19 @@
       testNodeBootGcDeferred = { lib, ... }: {
         common.nixSettings.gcOnBootDelay = lib.mkOverride 90 "1d";
       };
+      # The kernel's notices, kept off the console until userspace starts. The kernel these hosts
+      # boot carries a certificate per module (modules/kernel-module-certificates.nix) and logs a
+      # line as it loads each: some 7,300 of them. The test driver boots with loglevel=7, which
+      # puts every one on the emulated serial port, and that took a KVM guest's kernel phase from
+      # 2s to 46s.
+      #
+      # Only the console, and only that early: warnings and errors still print, the messages
+      # still reach dmesg and the journal, and the sysctl puts the driver's 7 back as soon as
+      # systemd-sysctl runs. Priority 90 like the overrides above.
+      testNodeQuietKernelBoot = { lib, ... }: {
+        boot.consoleLogLevel = lib.mkOverride 90 5;
+        boot.kernel.sysctl."kernel.printk" = lib.mkOverride 90 7;
+      };
       # The harness's statically addressed NICs (eth1.., one per vlan), kept away from
       # NetworkManager, which modules/wifi.nix runs on every host. Left managed, NM puts an
       # auto-created DHCP profile ("Wired connection N") on any ethernet device it sees before
@@ -384,6 +397,7 @@
           testNodeClockGateOff
           testNodeCollectorHealthOff
           testNodeBootGcDeferred
+          testNodeQuietKernelBoot
         ];
         virtualisation.qemu.options = [ (testRtcBase pkgs.coreutils) ];
       };
@@ -680,6 +694,7 @@
           testNodeClockGateOff
           testNodeCollectorHealthOff
           testNodeBootGcDeferred
+          testNodeQuietKernelBoot
           testNodeCollectorApiKey
           testNodeMpTunnelOff
           testNodeMediaStoreS3
@@ -1293,6 +1308,7 @@
           testNodeClockGateOff
           testNodeCollectorHealthOff
           testNodeBootGcDeferred
+          testNodeQuietKernelBoot
           testNodeCollectorApiKey
           testNodeMpTunnelOff
           testNodeMediaStoreS3
@@ -1651,7 +1667,12 @@
       # tests run against it so a host-config change that breaks a feature fails that
       # feature's -anya variant.
       anyaFeherLaptopSystemModule = { ... }: {
-        imports = [ anyaFeherLaptopHostModule testNodeTimeSyncOff testNodeBootGcDeferred ];
+        imports = [
+          anyaFeherLaptopHostModule
+          testNodeTimeSyncOff
+          testNodeBootGcDeferred
+          testNodeQuietKernelBoot
+        ];
         virtualisation.qemu.options = [ (testRtcBase pkgs.coreutils) ];
       };
       # Stand-in for the machine-unique parts that live on the device, so the deployable laptop
