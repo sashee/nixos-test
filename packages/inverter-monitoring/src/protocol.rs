@@ -2,7 +2,7 @@
 
 use crate::crc::frame_crc;
 
-/// The nine commands this producer sends, per protocol.md.
+/// The commands this producer sends: the nine of protocol.md, and a temporary exception.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Command {
     Qid,
@@ -14,6 +14,9 @@ pub enum Command {
     Qpigs,
     Qpigs2,
     Qpiws,
+    /// **Temporary**, for [`crate::weak_light`] alone: a query protocol.md does not list, by its
+    /// text. Goes away with that module.
+    Unlisted(&'static str),
 }
 
 /// The five identity commands, read once on connect and re-read on the static refresh.
@@ -48,6 +51,7 @@ impl Command {
             Command::Qpigs => "QPIGS",
             Command::Qpigs2 => "QPIGS2",
             Command::Qpiws => "QPIWS",
+            Command::Unlisted(text) => text,
         }
     }
 

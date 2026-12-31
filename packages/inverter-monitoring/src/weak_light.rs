@@ -1,12 +1,16 @@
 //! Weak-light probing. **Temporary**: it exists to find out how the unit's answers change around
-//! dawn and dusk, and goes away once that is known. To remove it, delete this file, its `mod` line
-//! and its block in `main::run`.
+//! dawn and dusk, and goes away once that is known. To remove it, delete this file, its `mod` line,
+//! its block in `main::run` and `Command::Unlisted`.
 //!
 //! The deployed unit restarts itself when PV is too weak to hold it up. A cycle a minute catches
 //! single moments of that, never the sequence. So while PV is weak, the time between two cycles is
-//! filled with the live commands, in random order so that no answer is always seen in the wake of
-//! the same other one. The answers go to the log and nowhere else: not to the published
-//! measurements, and not to the link counters.
+//! filled with commands, in random order so that no answer is always seen in the wake of the same
+//! other one. The answers go to the log and nowhere else: not to the published measurements, and
+//! not to the link counters.
+//!
+//! After a restart `QPIWS` still answers all zeroes for a moment when `QMOD` and `QPIGS` are back
+//! to normal, and nothing in the answer gives that away. The open question is whether some other
+//! query fills in later still, and so could tell that `QPIWS` can be trusted: see [`CANDIDATES`].
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,13 +24,31 @@ use crate::{describe_answer, exchange, shuffle_seed, unix_seconds, Exchange, Pol
 const WEAK_PV_WATTS: i64 = 50;
 
 /// Silence before each command.
-const PAUSE: Duration = Duration::from_millis(100);
+const PAUSE: Duration = Duration::from_millis(50);
 
 /// No probe is sent this close to the next cycle. Longer than the response timeout, so a last
 /// probe that is never answered is still given up on before the cycle is due.
 const STOP_BEFORE: Duration = Duration::from_secs(3);
 
-const COMMANDS: [Command; 4] = [Command::Qmod, Command::Qpigs, Command::Qpigs2, Command::Qpiws];
+/// Asked in every round: the ones whose order after a restart is known, to place the others by.
+const EVERY_ROUND: [Command; 3] = [Command::Qmod, Command::Qpigs, Command::Qpiws];
+
+/// A few of these are picked at random for each round. All of them in every round would make it
+/// more than twice as long, and `QPIWS` would be asked too rarely to see when it changes.
+///
+/// The unlisted ones are inquiries of the same protocol family that the deployed unit answers, and
+/// whose answers are never all zeroes on a unit that is up.
+const CANDIDATES: [Command; 7] = [
+    Command::Qpigs2,
+    Command::Unlisted("QPIRI"),
+    Command::Unlisted("QPGS0"),
+    Command::Unlisted("Q1"),
+    Command::Unlisted("QET"),
+    Command::Unlisted("QBEQI"),
+    Command::Unlisted("QT"),
+];
+
+const CANDIDATES_PER_ROUND: usize = 2;
 
 /// Total PV power of a cycle, over both strings. A valid cycle always has both.
 pub fn pv_watts(cycle: &Cycle) -> Option<i64> {
@@ -39,9 +61,15 @@ pub fn active(last_valid_pv_watts: Option<i64>) -> bool {
     last_valid_pv_watts.is_none_or(|watts| watts < WEAK_PV_WATTS)
 }
 
-/// The commands to send: all four, in a new order each round, for as long as they are asked for.
+/// One round: the fixed commands and a random pick of the candidates, in random order.
+fn round(pick_seed: u64, order_seed: u64) -> Vec<Command> {
+    let picked = shuffle(CANDIDATES.to_vec(), pick_seed).into_iter().take(CANDIDATES_PER_ROUND);
+    shuffle(EVERY_ROUND.into_iter().chain(picked).collect(), order_seed)
+}
+
+/// The commands to send: a new round after each round, for as long as they are asked for.
 fn rounds(mut next_seed: impl FnMut() -> u64) -> impl Iterator<Item = Command> {
-    std::iter::repeat_with(move || shuffle(COMMANDS.to_vec(), next_seed())).flatten()
+    std::iter::repeat_with(move || round(next_seed(), next_seed())).flatten()
 }
 
 /// Probe until the next cycle is near, and return everything that came back.
@@ -103,7 +131,7 @@ pub fn describe(probes: &Polled) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::time::UNIX_EPOCH;
 
     use super::*;
@@ -154,23 +182,48 @@ mod tests {
         assert_eq!(pv_watts(&Cycle::default()), None);
     }
 
-    /// Every round asks for everything, and over enough rounds every order turns up.
+    /// Every round has the fixed commands and two different candidates, and over enough rounds
+    /// every pair of candidates and every order turns up, none of them much more than the others.
     #[test]
-    fn each_round_is_all_four_commands_in_an_order_of_its_own() {
-        // Seeds as the clock would give them: rounds a bit over a second apart, in nanoseconds.
-        let mut clock = 1_798_560_224_102_345_678u64;
-        let sent: Vec<Command> = rounds(move || {
-            clock += 1_290_123_457;
-            clock
-        })
-        .take(1000 * COMMANDS.len())
-        .collect();
+    fn each_round_is_the_fixed_commands_and_two_candidates_in_an_order_of_its_own() {
+        const ROUNDS: usize = 4200;
+        const LENGTH: usize = EVERY_ROUND.len() + CANDIDATES_PER_ROUND;
+        // Seeds as the clock would give them, in nanoseconds: the two of a round next to each
+        // other, and the rounds a bit over a second and a half apart.
+        let mut seeds = (0..).flat_map(|round: u64| {
+            let start = 1_798_560_224_102_345_678 + round * 1_640_123_457;
+            [start, start + 780]
+        });
+        let sent: Vec<Command> =
+            rounds(move || seeds.next().unwrap()).take(ROUNDS * LENGTH).collect();
 
-        let orders: BTreeSet<&[Command]> = sent.chunks(COMMANDS.len()).collect();
-        for order in &orders {
-            assert_eq!(BTreeSet::from_iter(*order), BTreeSet::from_iter(&COMMANDS), "{order:?}");
+        let mut pairs: BTreeMap<BTreeSet<Command>, usize> = BTreeMap::new();
+        let mut places: BTreeMap<(Command, usize), usize> = BTreeMap::new();
+        for round in sent.chunks(LENGTH) {
+            let asked = BTreeSet::from_iter(round.iter().copied());
+            assert_eq!(asked.len(), LENGTH, "asked twice: {round:?}");
+            let picked = &asked - &BTreeSet::from(EVERY_ROUND);
+            assert_eq!(picked.len(), CANDIDATES_PER_ROUND, "{round:?}");
+            assert!(picked.is_subset(&BTreeSet::from(CANDIDATES)), "{round:?}");
+            *pairs.entry(picked).or_default() += 1;
+            for command in EVERY_ROUND {
+                let place = round.iter().position(|sent| *sent == command).unwrap();
+                *places.entry((command, place)).or_default() += 1;
+            }
         }
-        assert_eq!(orders.len(), 24, "four commands have 24 orders");
+
+        assert_eq!(pairs.len(), 21, "seven candidates make 21 pairs");
+        let even = ROUNDS / 21;
+        assert!(pairs.values().all(|n| (even / 2..even * 2).contains(n)), "{pairs:?}");
+        assert_eq!(places.len(), EVERY_ROUND.len() * LENGTH);
+        let even = ROUNDS / LENGTH;
+        assert!(places.values().all(|n| (even / 2..even * 2).contains(n)), "{places:?}");
+    }
+
+    /// `F8 54` is what the deployed unit accepted for `QPIRI`.
+    #[test]
+    fn an_unlisted_query_is_framed_like_the_others() {
+        assert_eq!(Command::Unlisted("QPIRI").request(), b"QPIRI\xF8\x54\x0D");
     }
 
     #[test]
