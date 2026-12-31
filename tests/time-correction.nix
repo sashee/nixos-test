@@ -316,7 +316,7 @@ nixpkgs.lib.nixos.runTest {
   skipTypeCheck = true;
   inherit globalTimeout;
 
-  # Six nodes brought up together, which is the shape that made this necessary; see the file.
+  # Five peers brought up together, which is the shape that made this necessary; see the file.
   defaults = import ./slow-tcg-node.nix;
 
   nodes.dohgood = { nodes, ... }: {
@@ -440,7 +440,14 @@ nixpkgs.lib.nixos.runTest {
     IN_2030 = "${in2030}"
     IN_2030_EPOCH = ${toString in2030Epoch}
 
-    start_all()
+    # The peers first, and `machine` only once all of them are up. It needs none of them to boot;
+    # this is about load. Six nodes booting at once on the KVM-less aarch64 runner's four vCPUs
+    # took 8-10 minutes, and failed both attempts of the 2026-12-30 job: one peer missed the
+    # driver's 600s connect limit, then udev reached machine's NICs a minute after NetworkManager
+    # had started, which holds back NM's "startup complete" past the 60s that
+    # NetworkManager-wait-online allows -- a failed unit for the last subtest to trip over.
+    for peer in (dohgood, dohstale, ntsgood, ntsstale, ntsredirect):
+        peer.start()
 
     for peer in (dohgood, dohstale):
         peer.wait_for_unit("fake-doh.service")
@@ -451,6 +458,8 @@ nixpkgs.lib.nixos.runTest {
     ntsgood.wait_for_unit("chronyd.service")
     ntsstale.wait_for_unit("chronyd.service")
     ntsredirect.wait_for_unit("chronyd.service")
+
+    machine.start()
     machine.wait_for_unit("multi-user.target")
 
     def peer_ip(node):
