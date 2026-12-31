@@ -52,8 +52,8 @@
 * temporary, to find out how the responses change at dawn and dusk
 * active when the total PV power in the last valid measurement is below 50 W, or there is no valid measurement yet
 * runs between the normal measurements:
-    * sends `QMOD`, `QPIGS`, `QPIGS2`, `QPIWS` in a new random order each round
-    * waits 100 ms between commands
+    * sends `QMOD`, `QPIGS`, `QPIWS` and two randomly chosen ones of `QPIGS2`, `QPIRI`, `QPGS0`, `Q1`, `QET`, `QBEQI`, `QT`, in a new random order each round
+    * waits 50 ms between commands
     * stops 3 seconds before the next normal measurement
     * a NAK, a timeout or a bad frame does not stop it
 * keeps the responses in memory, and writes them to the log as a single line (one journal entry), then clears them:
