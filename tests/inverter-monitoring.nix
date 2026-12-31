@@ -205,6 +205,20 @@ nixpkgs.lib.nixos.runTest {
 
     CLEAR = b"0" * 36
 
+    # Temporary, for the weak-light probes: queries protocol.md does not list, with what the
+    # deployed unit answered on 2026-12-31.
+    UNLISTED = {
+        b"QPIRI": b"230.0 34.7 230.0 50.0 34.7 8000 8000 48.0 48.0 46.0 56.0 56.0 2 030 080 "
+                  b"0 0 2 9 01 0 0 54.0 0 1 480 0 150",
+        b"QPGS0": b"0 92932210103714 B 00 000.0 00.00 229.8 50.00 0574 0121 007 52.4 000 062 "
+                  b"090.0 000 00574 00121 001 10100110 0 2 080 120 030 00 000 091.2 00",
+        b"Q1": b"00001 03424 01 00 00 021 030 025 019 02 00 000 0030 0066 0000 00.00 11 0 060 "
+               b"030 080 030 58.40 000 120 0 0000",
+        b"QET": b"04667500",
+        b"QBEQI": b"0 060 030 080 030 58.40 224 120 0 0000",
+        b"QT": b"20180922041812",
+    }
+
     # Everything the simulator will say, and the switches the subtests flip. One dict behind one
     # lock rather than a class: the test needs to change it from the driver thread and read it
     # back, and nothing else about it is interesting.
@@ -270,6 +284,8 @@ nixpkgs.lib.nixos.runTest {
                 return frame(b"NAK") if state["nak_qpigs2"] else frame(state["qpigs2"])
             if command == b"QPIWS":
                 return frame(state["qpiws"])
+            if command in UNLISTED:
+                return frame(UNLISTED[command])
         return None
 
 
@@ -907,23 +923,32 @@ nixpkgs.lib.nixos.runTest {
             f"cycles and {probe_naks} NAKed probes"
         )
 
-        # Rounds of all four live commands, not always in the same order, with their answers.
+        # Rounds of three fixed commands and two of the others, not always the same two or in the
+        # same order, with their answers.
         rounds = [
-            tuple(command for command, _, _, _ in probes[at:at + 4])
+            tuple(command for command, _, _, _ in probes[at:at + 5])
             for _, probes in lines
-            for at in range(0, len(probes) - 3, 4)
+            for at in range(0, len(probes) - 4, 5)
         ]
         assert rounds, f"no gap was long enough for a whole round: {lines}"
+        unlisted = {command.decode(): answer.decode() for command, answer in UNLISTED.items()}
         for commands in rounds:
-            assert set(commands) == {"QMOD", "QPIGS", "QPIGS2", "QPIWS"}, commands
-        assert len(set(rounds)) > 1, f"{len(rounds)} rounds, all in the order {rounds[0]}"
+            assert len(set(commands)) == 5, commands
+            assert {"QMOD", "QPIGS", "QPIWS"} < set(commands), commands
+            assert set(commands) <= {"QMOD", "QPIGS", "QPIWS", "QPIGS2", *unlisted}, commands
+        assert len(set(rounds)) > 1, f"{len(rounds)} rounds, all of them {rounds[0]}"
         assert ("QMOD", '"B"') in {(command, answer) for command, _, _, answer in answers}
+        asked = {command for command, _, _, _ in answers} & set(unlisted)
+        assert len(asked) > 2, f"only {asked} in {len(rounds)} rounds"
+        for command, _, _, answer in answers:
+            if command in unlisted:
+                assert answer == f'"{unlisted[command]}"', (command, answer)
 
-        # 100 ms between commands, none in the last 3 seconds before a cycle, and one entry for
+        # 50 ms between commands, none in the last 3 seconds before a cycle, and one entry for
         # the whole gap. A gap is under two seconds here, so two in one would start that close.
         for _, probes in lines:
             times = [(sent, answered) for _, sent, answered, _ in probes]
-            assert all(after[0] - before[1] >= 99 for before, after in zip(times, times[1:])), times
+            assert all(after[0] - before[1] >= 49 for before, after in zip(times, times[1:])), times
             assert times[-1][0] < (INTERVAL - 3) * 1000, times
         starts = [started for started, _ in lines]
         assert all(after - before > INTERVAL / 2 for before, after in zip(starts, starts[1:])), starts
