@@ -99,7 +99,8 @@
     * load_on, charging, charging_scc, charging_ac, float_charge, switch_on,
         configuration_changed, scc_firmware_updated, add_sbu_priority_version,
         battery_voltage_to_steady_while_charging
-    * scc_temperature, inverter_temperature, inverter_battery_temperature, transformer_temperature, fan_speed: from `Q1`
+    * scc_temperature_celsius, inverter_temperature_celsius, inverter_battery_temperature_celsius,
+        transformer_temperature_celsius, fan_speed_percent, charge_stage_code, charge_stage: from `Q1`
     * warnings_raw, warnings_asserted_count, inverter_fault
     * link_connected_seconds, link_discarded_frames, link_unsupported_commands
 
