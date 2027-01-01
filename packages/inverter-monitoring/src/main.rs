@@ -8,9 +8,9 @@
 //!
 //! ## Valid, invalid and fatal cycles
 //!
-//! Each cycle sends [`POLL_SEQUENCE`] -- `QMOD`, `QPIGS`, `QPIGS2`, `QPIWS`, `QPIGS`, `QMOD` --
-//! and every command in it, whatever the ones before it said. What came back then decides the
-//! cycle, per `spec/features/inverter-monitoring/inverter-monitoring.md`:
+//! Each cycle sends [`POLL_SEQUENCE`] -- `QMOD`, `QPIGS`, `QPIGS2`, `QPIWS`, `QPIGS`, `QMOD`,
+//! `Q1` -- and every command in it, whatever the ones before it said. What came back then decides
+//! the cycle, per `spec/features/inverter-monitoring/inverter-monitoring.md`:
 //!
 //! * **Valid.** Every command answered with a payload that parses, neither `QMOD` said `P`, and
 //!   neither `QPIGS` is all zeroes. Published, built from the first answer of each command.
@@ -47,7 +47,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use discover::{Candidate, Probe};
-use parse::{ModeReading, Qpigs, Qpigs2, Qpiws};
+use parse::{ModeReading, Qpigs, Qpigs2, Qpiws, Q1};
 use port::{Opened, SerialPort, Transport};
 use protocol::{parse_response, Command, Response, POLL_SEQUENCE, STATIC_COMMANDS};
 use record::{Cycle, Link, Record, Value};
@@ -323,6 +323,7 @@ enum Reading {
     Qpigs(Qpigs),
     Qpigs2(Qpigs2),
     Qpiws(Qpiws),
+    Q1(Q1),
 }
 
 /// One answer, judged on its own.
@@ -362,6 +363,7 @@ fn judge(command: Command, answer: &Answer) -> Verdict {
         Command::Qpigs => parse::parse_qpigs(payload).map(Reading::Qpigs),
         Command::Qpigs2 => parse::parse_qpigs2(payload).map(Reading::Qpigs2),
         Command::Qpiws => parse::parse_qpiws(payload).map(Reading::Qpiws),
+        Command::Q1 => parse::parse_q1(payload).map(Reading::Q1),
         other => Err(format!("{} is not a poll command", other.text())),
     };
     let reading = match parsed {
@@ -417,6 +419,7 @@ fn assess(exchanges: &[Exchange]) -> Assessment {
                 Cycle { qpigs2: Some(qpigs2), ..cycle }
             }
             Reading::Qpiws(qpiws) if cycle.qpiws.is_none() => Cycle { qpiws: Some(qpiws), ..cycle },
+            Reading::Q1(q1) if cycle.q1.is_none() => Cycle { q1: Some(q1), ..cycle },
             _ => cycle,
         },
     );
@@ -749,7 +752,7 @@ fn run(options: Options) -> Result<(), String> {
         }
 
         // Anchored to the start rather than sleeping a fixed interval after each cycle: the
-        // cycle itself takes about 1.5 seconds of wire time, which a plain sleep would add to
+        // cycle itself takes about 2 seconds of wire time, which a plain sleep would add to
         // every interval until the samples had drifted a minute off the hour.
         let next = started + options.interval * (tick as u32 + 1);
 
@@ -843,6 +846,7 @@ mod tests {
     const QPIGS2_SAMPLE: &[u8] = b"05.4 212.5 01156 ";
     /// What the deployed unit reports on an ordinary day: line fail and EEPROM fault.
     const QPIWS_USUAL: &[u8] = b"000001000000000001000000000000000000";
+    const Q1_SAMPLE: &[u8] = b"00001 03399 01 00 00 034 023 024 027 02 00 000 0098 1553 0000 00.00 11 0 060 030 080 030 58.40 000 120 0 0000";
 
     /// What the deployed unit sends for QPIGS while it restarts.
     fn zeroed(payload: &[u8]) -> Vec<u8> {
@@ -858,6 +862,7 @@ mod tests {
             Some(build_response(QPIWS_USUAL)),
             Some(build_response(QPIGS_SAMPLE)),
             Some(build_response(b"B")),
+            Some(build_response(Q1_SAMPLE)),
         ]
     }
 
@@ -879,9 +884,9 @@ mod tests {
     }
 
     #[test]
-    fn the_sequence_brackets_the_cycle_with_qmod_and_qpigs() {
+    fn the_sequence_repeats_qmod_and_qpigs_and_ends_with_q1() {
         let texts: Vec<&str> = POLL_SEQUENCE.iter().map(|c| c.text()).collect();
-        assert_eq!(texts, ["QMOD", "QPIGS", "QPIGS2", "QPIWS", "QPIGS", "QMOD"]);
+        assert_eq!(texts, ["QMOD", "QPIGS", "QPIGS2", "QPIWS", "QPIGS", "QMOD", "Q1"]);
     }
 
     /// The repeats are there to be checked. What gets published is the first answer of each,
@@ -902,6 +907,7 @@ mod tests {
         assert_eq!(assessment.cycle.qpigs.as_ref().unwrap().battery_voltage, 54.2);
         assert_eq!(assessment.cycle.qpigs2.as_ref().unwrap().pv2_charging_power, 1156);
         assert_eq!(assessment.cycle.qpiws.as_ref().unwrap().asserted_count(), 2);
+        assert_eq!(assessment.cycle.q1.as_ref().unwrap().fan_speed_percent, 98);
         assert_eq!(port.written, sequence_requests(1));
     }
 
@@ -923,6 +929,8 @@ mod tests {
             (1, Some(corrupt), "QPIGS#1 CRC mismatch", 1, 0),
             (0, Some(build_response(b"BB")), "QMOD#1 unparseable: QMOD payload is 2 byte(s)", 1, 0),
             (2, Some(build_response(b"05.4 212.5 01156")), "QPIGS2 unparseable:", 1, 0),
+            (6, Some(build_response(&[0; 109])), "Q1 unparseable:", 1, 0),
+            (6, Some(build_response(b"NAK")), "Q1 answered NAK", 0, 1),
         ];
         for (position, reply, problem, discarded, naks) in cases {
             let mut port = FakePort::answering(with_answer(position, reply));
@@ -968,6 +976,7 @@ mod tests {
             Some(build_response(&[b'0'; 36])),
             Some(zero),
             None,
+            Some(build_response(&[0; 109])),
         ];
         let (_, assessment) = poll_and_assess(&mut FakePort::answering(replies));
         let expected = [
@@ -976,6 +985,7 @@ mod tests {
             "QPIGS2 answered NAK",
             "QPIGS#2 is all zeroes",
             "QMOD#2 timed out after",
+            "Q1 unparseable",
         ];
         assert_eq!(assessment.problems.len(), expected.len(), "{:?}", assessment.problems);
         for (got, want) in assessment.problems.iter().zip(expected) {
@@ -1038,10 +1048,10 @@ mod tests {
     /// The one invalid cycle that ends the run: nothing answered at all.
     #[test]
     fn a_cycle_where_nothing_answers_is_silent() {
-        let (_, assessment) = poll_and_assess(&mut FakePort::answering(vec![None; 6]));
+        let (_, assessment) = poll_and_assess(&mut FakePort::answering(vec![None; 7]));
         assert!(assessment.silent);
-        assert_eq!(assessment.problems.len(), 6);
-        assert_eq!(assessment.discarded, 6);
+        assert_eq!(assessment.problems.len(), 7);
+        assert_eq!(assessment.discarded, 7);
     }
 
     /// Anything at all coming back -- even a frame that fails its CRC, even a NAK -- means the
@@ -1051,7 +1061,7 @@ mod tests {
         let mut corrupt = build_response(b"B");
         corrupt[1] ^= 0xFF;
         for answer in [corrupt, build_response(b"NAK"), build_response(b"B")] {
-            let mut replies = vec![None; 6];
+            let mut replies = vec![None; 7];
             replies[0] = Some(answer);
             let (_, assessment) = poll_and_assess(&mut FakePort::answering(replies));
             assert!(!assessment.silent);

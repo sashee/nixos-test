@@ -55,6 +55,8 @@ mod tests {
             ("QPIGS", [0xB7, 0xA9]),
             ("QPIGS2", [0x68, 0x2D]),
             ("QPIWS", [0xB4, 0xDA]),
+            ("Q1", [0x1B, 0xFC]),
+            ("QPGS0", [0x3F, 0xDA]),
         ];
         for (command, expected) in cases {
             assert_eq!(frame_crc(command.as_bytes()), *expected, "request CRC for {command}");

@@ -5,7 +5,7 @@
 //! cadence and a receiver with no retention, every extra record per cycle is another half a
 //! million permanent rows a year on an SD card. Fields are cheap, records are not.
 
-use crate::parse::{ModeReading, Qpigs, Qpigs2, Qpiws, INVERTER_FAULT_BIT};
+use crate::parse::{ModeReading, Qpigs, Qpigs2, Qpiws, INVERTER_FAULT_BIT, Q1};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -71,6 +71,7 @@ pub struct Cycle {
     pub qpigs: Option<Qpigs>,
     pub qpigs2: Option<Qpigs2>,
     pub qpiws: Option<Qpiws>,
+    pub q1: Option<Q1>,
     pub link: Link,
 }
 
@@ -82,6 +83,7 @@ pub fn status_record(cycle: &Cycle) -> Record {
     let qpigs = cycle.qpigs.as_ref();
     let qpigs2 = cycle.qpigs2.as_ref();
     let qpiws = cycle.qpiws.as_ref();
+    let q1 = cycle.q1.as_ref();
 
     Record::new(STATUS)
         .with_field("mode_code", opt(cycle.mode.as_ref().map(|m| Value::str(m.code.to_string()))))
@@ -121,7 +123,6 @@ pub fn status_record(cycle: &Cycle) -> Record {
         .with_field("pv2_voltage_volts", num(qpigs2.map(|q| q.pv2_voltage)))
         .with_field("pv2_charging_power_watts", int(qpigs2.map(|q| q.pv2_charging_power)))
         .with_field("bus_voltage_volts", int(qpigs.map(|q| q.bus_voltage)))
-        .with_field("heat_sink_temperature_celsius", int(qpigs.map(|q| q.heat_sink_temperature)))
         .with_field("eeprom_version", int(qpigs.map(|q| q.eeprom_version)))
         .with_field("load_on", flag(qpigs.map(|q| q.load_on)))
         .with_field("charging", flag(qpigs.map(|q| q.charging)))
@@ -135,6 +136,19 @@ pub fn status_record(cycle: &Cycle) -> Record {
         .with_field(
             "battery_voltage_to_steady_while_charging",
             flag(qpigs.map(|q| q.battery_voltage_to_steady_while_charging)),
+        )
+        .with_field("scc_temperature_celsius", int(q1.map(|q| q.scc_temperature)))
+        .with_field("inverter_temperature_celsius", int(q1.map(|q| q.inverter_temperature)))
+        .with_field(
+            "inverter_battery_temperature_celsius",
+            int(q1.map(|q| q.inverter_battery_temperature)),
+        )
+        .with_field("transformer_temperature_celsius", int(q1.map(|q| q.transformer_temperature)))
+        .with_field("fan_speed_percent", int(q1.map(|q| q.fan_speed_percent)))
+        .with_field("charge_stage_code", opt(q1.map(|q| Value::str(&q.charge_stage_code))))
+        .with_field(
+            "charge_stage",
+            opt(q1.and_then(|q| q.charge_stage).map(|stage| Value::str(stage.name()))),
         )
         .with_field("warnings_raw", opt(qpiws.map(|q| Value::str(&q.raw))))
         .with_field("warnings_asserted_count", int(qpiws.map(|q| q.asserted_count())))
@@ -225,9 +239,10 @@ pub fn format_pairs(pairs: &[(String, Value)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse::{parse_qmod, parse_qpigs, parse_qpigs2, parse_qpiws};
+    use crate::parse::{parse_q1, parse_qmod, parse_qpigs, parse_qpigs2, parse_qpiws};
 
     const SAMPLE: &[u8] = b"000.0 00.0 226.7 50.0 0997 0825 012 429 54.20 041 080 0062 09.2 196.4 00.00 00000 00010110 00 00 01819 010";
+    const Q1_SAMPLE: &[u8] = b"00001 03399 01 00 00 034 023 024 027 02 00 000 0098 1553 0000 00.00 11 0 060 030 080 030 58.40 000 120 0 0000";
 
     fn full_cycle() -> Cycle {
         Cycle {
@@ -235,6 +250,7 @@ mod tests {
             qpigs: Some(parse_qpigs(SAMPLE).unwrap()),
             qpigs2: Some(parse_qpigs2(b"05.4 212.5 01156 ").unwrap()),
             qpiws: Some(parse_qpiws(b"000001000000000001000000000000000000").unwrap()),
+            q1: Some(parse_q1(Q1_SAMPLE).unwrap()),
             link: Link { connected_seconds: 90, discarded_frames: 2, unsupported_commands: 0 },
         }
     }
@@ -265,6 +281,23 @@ mod tests {
         assert_eq!(body(&record, "mode"), Value::str("battery"));
         assert_eq!(body(&record, "mode_code"), Value::str("B"));
         assert_eq!(body(&record, "pv2_voltage_volts"), Value::Double(212.5));
+        assert_eq!(body(&record, "scc_temperature_celsius"), Value::Int(34));
+        assert_eq!(body(&record, "inverter_temperature_celsius"), Value::Int(23));
+        assert_eq!(body(&record, "inverter_battery_temperature_celsius"), Value::Int(24));
+        assert_eq!(body(&record, "transformer_temperature_celsius"), Value::Int(27));
+        assert_eq!(body(&record, "fan_speed_percent"), Value::Int(98));
+        assert_eq!(body(&record, "charge_stage_code"), Value::str("11"));
+        assert_eq!(body(&record, "charge_stage"), Value::str("bulk"));
+    }
+
+    /// The same as for a mode: the code is published even when there is no name for it.
+    #[test]
+    fn a_charge_stage_without_a_name_is_still_recorded_by_its_code() {
+        let payload = [&Q1_SAMPLE[..68], b"14", &Q1_SAMPLE[70..]].concat();
+        let cycle = Cycle { q1: Some(parse_q1(&payload).unwrap()), ..full_cycle() };
+        let record = status_record(&cycle);
+        assert_eq!(body(&record, "charge_stage_code"), Value::str("14"));
+        assert_eq!(body(&record, "charge_stage"), Value::Null);
     }
 
     /// The property that makes a query stable across hosts and firmwares: the key set does not
