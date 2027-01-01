@@ -7,6 +7,21 @@
 * all incoming communication needs to check the CRC and discard the message on failure
 * every failure exits the unit, systemd will restart it
 
+### Querying the inverter
+
+* send each commands one-by-one without pause, waiting for the answers before sending the next one
+* timeout is 2 seconds per command
+* mark the read as invalid if any of these happen:
+    * (if this command is sent) `QPGS0` serial number is all zeroes
+        * why? during reboot some data is invalid or zeroed out. Apparently the serial is the last one to come back correct so it guards everything after it
+    * (if this command is sent) `QPIGS` is all zeroes
+    * any of the responses are NAK or CRC failure
+    * any of the requests timeout
+    * any of the requests produce an unparseable answer
+* if a measurement is invalid:
+    * if none of the requests produced a valid response => error
+    * otherwise => count the invalid tries, skip publishing, continue with the next cycle
+
 ### Locking the USB
 
 * after open(), use flock()
@@ -21,38 +36,26 @@
 * for each device:
     * listens to it for 10 seconds => if there is data coming without asking then it's the BMS => skip
     * sets the serial parameters
-    * writes `QID` command and listens for a response with a small timeout => if valid response then found the USB
+    * writes `QID` command and listens for a response => if valid response then found the USB
 * if no suitable USB found => exits and let systemd restart it
 
 ### Static data
 
 * first thing after finding the USB is to read the static data
-* queries `QID`, `QVFW`, `QVFW3`, `QMN`, `QGMN`
+* queries `QPGS0`, `QID`, `QVFW`, `QVFW3`, `QMN`, `QGMN`, in this order
 * refresh these data once every hour
 
 ### Continuous monitoring
 
 * collects every minute
-* queries `QMOD`, `QPIGS`, `QPIGS2`, `QPIWS`, `QPIGS`, `QMOD`, `Q1`, in this order
-* the measurement is populated from the first of each request type
-* mark the measurements as invalid if any of these happen:
-    * any `QMOD` is `P`
-    * any `QPIGS` is all zeroes
-    * any of the responses are NAK or CRC failure
-    * any of the requests timeout
-    * any of the requests produce an unparseable answer
-* if a measurement is invalid:
-    * write all responses to the log along with their timings (sent and received)
-    * don't make the service stop, continue with the next cycle when it happens
-        * except when none of the requests answered, in which case treat it as a normal error and let the normal restart rule apply
-    * don't publish a measurement for it
+* queries `QPGS0`, `QMOD`, `QPIGS`, `QPIGS2`, `QPIWS`, `Q1`, in this order
 
 ### Weak-light probing
 
-* temporary, to find out how the responses change at dawn and dusk
+* temporary, to find out if the static data is always correct after `QPGS0` is ready
 * active when the total PV power in the last valid measurement is below 50 W, or there is no valid measurement yet
 * runs between the normal measurements:
-    * sends `QMOD`, `QPIGS`, `QPIWS` and `QPGS0`, in a new random order each round, without a pause
+    * sends `QPGS0`, `QID`, `QVFW`, `QVFW3`, `QMN` and `QGMN`, in a new random order each round, without a pause
     * stops 3 seconds before the next normal measurement
     * a NAK, a timeout or a bad frame does not stop it
 * keeps the responses in memory, and writes them to the log as a single line (one journal entry), then clears them:
@@ -64,7 +67,6 @@
 ### Measurements
 
 * the metrics are in the `inverter` namespace, so each measurement is `inverter.<name>` and sub measurements are `inverter.<name>.<sub>`
-* all fields can be missing if the value can not be collected
 * values are emitted as scaled numbers in natural units, not as the raw ASCII fields (`54.20` => `54.2` volts, field 18's 10 mV steps => volts); version fields stay opaque strings
 
 * resource attributes:
@@ -101,7 +103,7 @@
     * scc_temperature_celsius, inverter_temperature_celsius, inverter_battery_temperature_celsius,
         transformer_temperature_celsius, fan_speed_percent, charge_stage_code, charge_stage: from `Q1`
     * warnings_raw, warnings_asserted_count, inverter_fault
-    * link_connected_seconds, link_discarded_frames, link_unsupported_commands
+    * link_connected_seconds, link_discarded_frames, link_unsupported_commands, link_invalid_measurements
 
 #### status.flag
 

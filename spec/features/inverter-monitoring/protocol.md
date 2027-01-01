@@ -61,7 +61,7 @@ Request frames are constant — precomputed here so you never need to derive the
 
 The five `static` commands only need to be read once at startup (or on reconnect) — they
 identify the unit and cannot change while it is powered. Poll only `QMOD`, `QPIGS`,
-`QPIGS2`, `Q1`, and `QPIWS` on an interval.
+`QPIGS2`, `Q1`, `QPGS0`, and `QPIWS` on an interval.
 
 ## Identity commands
 
