@@ -5,7 +5,9 @@
 //! cadence and a receiver with no retention, every extra record per cycle is another half a
 //! million permanent rows a year on an SD card. Fields are cheap, records are not.
 
-use crate::parse::{ModeReading, Qpigs, Qpigs2, Qpiws, INVERTER_FAULT_BIT, Q1};
+use crate::parse::{
+    ChargeStage, Mode, ModeReading, Qpigs, Qpigs2, Qpiws, INVERTER_FAULT_BIT, Q1,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -58,106 +60,102 @@ pub struct Link {
     pub connected_seconds: u64,
     pub discarded_frames: u64,
     pub unsupported_commands: u64,
+    /// Cycles not published, for whatever reason. The only trace they leave.
+    pub invalid_measurements: u64,
 }
 
-/// The readings of one poll cycle, from the first answer to each command.
-///
-/// Each part is optional because a record must still have a shape when one is missing -- the
-/// spec allows any field to be absent. The producer itself only publishes complete cycles: one
-/// with a command that timed out, NAKed or failed its CRC is invalid and not published at all.
-#[derive(Debug, Default)]
+/// The readings of one valid poll cycle. Complete by construction: a cycle with anything missing
+/// is invalid, and is not published at all.
+#[derive(Debug)]
 pub struct Cycle {
-    pub mode: Option<ModeReading>,
-    pub qpigs: Option<Qpigs>,
-    pub qpigs2: Option<Qpigs2>,
-    pub qpiws: Option<Qpiws>,
-    pub q1: Option<Q1>,
+    pub mode: ModeReading,
+    pub qpigs: Qpigs,
+    pub qpigs2: Qpigs2,
+    pub qpiws: Qpiws,
+    pub q1: Q1,
     pub link: Link,
 }
 
 /// Every key the status record can carry, always in this order and always present.
 ///
-/// A key is never dropped, only nulled. The receiver keeps whatever it is sent and a consumer
-/// should see the same column set from every cycle, whether or not this unit answers `QPIGS2`.
+/// Only the names of a mode and of a charge stage can be null, for a code that has none.
 pub fn status_record(cycle: &Cycle) -> Record {
-    let qpigs = cycle.qpigs.as_ref();
-    let qpigs2 = cycle.qpigs2.as_ref();
-    let qpiws = cycle.qpiws.as_ref();
-    let q1 = cycle.q1.as_ref();
+    let Cycle { mode, qpigs, qpigs2, qpiws, q1, link } = cycle;
 
     Record::new(STATUS)
-        .with_field("mode_code", opt(cycle.mode.as_ref().map(|m| Value::str(m.code.to_string()))))
-        .with_field(
-            "mode",
-            opt(cycle.mode.as_ref().and_then(|m| m.mode).map(|m| Value::str(m.name()))),
-        )
-        .with_field("grid_voltage_volts", num(qpigs.map(|q| q.grid_voltage)))
-        .with_field("grid_frequency_hz", num(qpigs.map(|q| q.grid_frequency)))
-        .with_field("output_voltage_volts", num(qpigs.map(|q| q.output_voltage)))
-        .with_field("output_frequency_hz", num(qpigs.map(|q| q.output_frequency)))
-        .with_field("output_apparent_power_va", int(qpigs.map(|q| q.output_apparent_power)))
-        .with_field("output_active_power_watts", int(qpigs.map(|q| q.output_active_power)))
-        .with_field("output_load_percent", int(qpigs.map(|q| q.output_load_percent)))
-        .with_field("battery_voltage_volts", num(qpigs.map(|q| q.battery_voltage)))
-        .with_field("battery_capacity_percent", int(qpigs.map(|q| q.battery_capacity)))
+        .with_field("mode_code", Value::str(mode.code.to_string()))
+        .with_field("mode", name(mode.mode.map(Mode::name)))
+        .with_field("grid_voltage_volts", Value::Double(qpigs.grid_voltage))
+        .with_field("grid_frequency_hz", Value::Double(qpigs.grid_frequency))
+        .with_field("output_voltage_volts", Value::Double(qpigs.output_voltage))
+        .with_field("output_frequency_hz", Value::Double(qpigs.output_frequency))
+        .with_field("output_apparent_power_va", Value::Int(qpigs.output_apparent_power))
+        .with_field("output_active_power_watts", Value::Int(qpigs.output_active_power))
+        .with_field("output_load_percent", Value::Int(qpigs.output_load_percent))
+        .with_field("battery_voltage_volts", Value::Double(qpigs.battery_voltage))
+        .with_field("battery_capacity_percent", Value::Int(qpigs.battery_capacity))
         .with_field(
             "battery_charging_current_amps",
-            int(qpigs.map(|q| q.battery_charging_current)),
+            Value::Int(qpigs.battery_charging_current),
         )
         .with_field(
             "battery_discharge_current_amps",
-            int(qpigs.map(|q| q.battery_discharge_current)),
+            Value::Int(qpigs.battery_discharge_current),
         )
         .with_field(
             "battery_voltage_from_scc1_volts",
-            num(qpigs.map(|q| q.battery_voltage_from_scc1)),
+            Value::Double(qpigs.battery_voltage_from_scc1),
         )
         .with_field(
             "battery_voltage_offset_fans_on_volts",
-            num(qpigs.map(|q| q.battery_voltage_offset_fans_on)),
+            Value::Double(qpigs.battery_voltage_offset_fans_on),
         )
-        .with_field("pv1_current_amps", num(qpigs.map(|q| q.pv1_current)))
-        .with_field("pv1_voltage_volts", num(qpigs.map(|q| q.pv1_voltage)))
-        .with_field("pv1_charging_power_watts", int(qpigs.map(|q| q.pv1_charging_power)))
-        .with_field("pv2_current_amps", num(qpigs2.map(|q| q.pv2_current)))
-        .with_field("pv2_voltage_volts", num(qpigs2.map(|q| q.pv2_voltage)))
-        .with_field("pv2_charging_power_watts", int(qpigs2.map(|q| q.pv2_charging_power)))
-        .with_field("bus_voltage_volts", int(qpigs.map(|q| q.bus_voltage)))
-        .with_field("eeprom_version", int(qpigs.map(|q| q.eeprom_version)))
-        .with_field("load_on", flag(qpigs.map(|q| q.load_on)))
-        .with_field("charging", flag(qpigs.map(|q| q.charging)))
-        .with_field("charging_scc", flag(qpigs.map(|q| q.charging_scc)))
-        .with_field("charging_ac", flag(qpigs.map(|q| q.charging_ac)))
-        .with_field("float_charge", flag(qpigs.map(|q| q.float_charge)))
-        .with_field("switch_on", flag(qpigs.map(|q| q.switch_on)))
-        .with_field("configuration_changed", flag(qpigs.map(|q| q.configuration_changed)))
-        .with_field("scc_firmware_updated", flag(qpigs.map(|q| q.scc_firmware_updated)))
-        .with_field("add_sbu_priority_version", flag(qpigs.map(|q| q.add_sbu_priority_version)))
+        .with_field("pv1_current_amps", Value::Double(qpigs.pv1_current))
+        .with_field("pv1_voltage_volts", Value::Double(qpigs.pv1_voltage))
+        .with_field("pv1_charging_power_watts", Value::Int(qpigs.pv1_charging_power))
+        .with_field("pv2_current_amps", Value::Double(qpigs2.pv2_current))
+        .with_field("pv2_voltage_volts", Value::Double(qpigs2.pv2_voltage))
+        .with_field("pv2_charging_power_watts", Value::Int(qpigs2.pv2_charging_power))
+        .with_field("bus_voltage_volts", Value::Int(qpigs.bus_voltage))
+        .with_field("eeprom_version", Value::Int(qpigs.eeprom_version))
+        .with_field("load_on", Value::Bool(qpigs.load_on))
+        .with_field("charging", Value::Bool(qpigs.charging))
+        .with_field("charging_scc", Value::Bool(qpigs.charging_scc))
+        .with_field("charging_ac", Value::Bool(qpigs.charging_ac))
+        .with_field("float_charge", Value::Bool(qpigs.float_charge))
+        .with_field("switch_on", Value::Bool(qpigs.switch_on))
+        .with_field("configuration_changed", Value::Bool(qpigs.configuration_changed))
+        .with_field("scc_firmware_updated", Value::Bool(qpigs.scc_firmware_updated))
+        .with_field("add_sbu_priority_version", Value::Bool(qpigs.add_sbu_priority_version))
         .with_field(
             "battery_voltage_to_steady_while_charging",
-            flag(qpigs.map(|q| q.battery_voltage_to_steady_while_charging)),
+            Value::Bool(qpigs.battery_voltage_to_steady_while_charging),
         )
-        .with_field("scc_temperature_celsius", int(q1.map(|q| q.scc_temperature)))
-        .with_field("inverter_temperature_celsius", int(q1.map(|q| q.inverter_temperature)))
+        .with_field("scc_temperature_celsius", Value::Int(q1.scc_temperature))
+        .with_field("inverter_temperature_celsius", Value::Int(q1.inverter_temperature))
         .with_field(
             "inverter_battery_temperature_celsius",
-            int(q1.map(|q| q.inverter_battery_temperature)),
+            Value::Int(q1.inverter_battery_temperature),
         )
-        .with_field("transformer_temperature_celsius", int(q1.map(|q| q.transformer_temperature)))
-        .with_field("fan_speed_percent", int(q1.map(|q| q.fan_speed_percent)))
-        .with_field("charge_stage_code", opt(q1.map(|q| Value::str(&q.charge_stage_code))))
+        .with_field("transformer_temperature_celsius", Value::Int(q1.transformer_temperature))
+        .with_field("fan_speed_percent", Value::Int(q1.fan_speed_percent))
+        .with_field("charge_stage_code", Value::str(&q1.charge_stage_code))
         .with_field(
             "charge_stage",
-            opt(q1.and_then(|q| q.charge_stage).map(|stage| Value::str(stage.name()))),
+            name(q1.charge_stage.map(ChargeStage::name)),
         )
-        .with_field("warnings_raw", opt(qpiws.map(|q| Value::str(&q.raw))))
-        .with_field("warnings_asserted_count", int(qpiws.map(|q| q.asserted_count())))
-        .with_field("inverter_fault", flag(qpiws.map(|q| q.bits[INVERTER_FAULT_BIT])))
-        .with_field("link_connected_seconds", Value::Int(cycle.link.connected_seconds as i64))
-        .with_field("link_discarded_frames", Value::Int(cycle.link.discarded_frames as i64))
+        .with_field("warnings_raw", Value::str(&qpiws.raw))
+        .with_field("warnings_asserted_count", Value::Int(qpiws.asserted_count()))
+        .with_field("inverter_fault", Value::Bool(qpiws.bits[INVERTER_FAULT_BIT]))
+        .with_field("link_connected_seconds", Value::Int(link.connected_seconds as i64))
+        .with_field("link_discarded_frames", Value::Int(link.discarded_frames as i64))
         .with_field(
             "link_unsupported_commands",
-            Value::Int(cycle.link.unsupported_commands as i64),
+            Value::Int(link.unsupported_commands as i64),
+        )
+        .with_field(
+            "link_invalid_measurements",
+            Value::Int(link.invalid_measurements as i64),
         )
 }
 
@@ -168,10 +166,8 @@ pub fn status_record(cycle: &Cycle) -> Record {
 /// that affordable -- `warnings_raw` and `warnings_asserted_count` on the status record are what
 /// keep "all clear" provable in their absence.
 pub fn flag_records(cycle: &Cycle) -> Vec<Record> {
-    let Some(qpiws) = cycle.qpiws.as_ref() else {
-        return Vec::new();
-    };
-    qpiws
+    cycle
+        .qpiws
         .asserted()
         .map(|(index, name)| {
             Record::new(FLAG)
@@ -182,20 +178,8 @@ pub fn flag_records(cycle: &Cycle) -> Vec<Record> {
         .collect()
 }
 
-fn opt(value: Option<Value>) -> Value {
-    value.unwrap_or(Value::Null)
-}
-
-fn num(value: Option<f64>) -> Value {
-    opt(value.map(Value::Double))
-}
-
-fn int(value: Option<i64>) -> Value {
-    opt(value.map(Value::Int))
-}
-
-fn flag(value: Option<bool>) -> Value {
-    opt(value.map(Value::Bool))
+fn name(known: Option<&str>) -> Value {
+    known.map_or(Value::Null, Value::str)
 }
 
 /// Resource attributes describing the unit itself, refreshed with the static data.
@@ -207,17 +191,15 @@ fn flag(value: Option<bool>) -> Value {
 pub fn identity_attributes(
     device: &str,
     device_name: Option<&str>,
-    identity: &[(&'static str, Option<String>)],
+    identity: &[(&'static str, String)],
 ) -> Vec<(String, Value)> {
     let mut attributes = vec![("inverter.device".to_owned(), Value::str(device))];
     if let Some(name) = device_name {
         attributes.push(("inverter.device_name".to_owned(), Value::str(name)));
     }
-    for (key, value) in identity {
-        if let Some(value) = value {
-            attributes.push((format!("inverter.{key}"), Value::str(value)));
-        }
-    }
+    attributes.extend(
+        identity.iter().map(|(key, value)| (format!("inverter.{key}"), Value::str(value))),
+    );
     attributes
 }
 
@@ -237,21 +219,26 @@ pub fn format_pairs(pairs: &[(String, Value)]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::parse::{parse_q1, parse_qmod, parse_qpigs, parse_qpigs2, parse_qpiws};
 
     const SAMPLE: &[u8] = b"000.0 00.0 226.7 50.0 0997 0825 012 429 54.20 041 080 0062 09.2 196.4 00.00 00000 00010110 00 00 01819 010";
     const Q1_SAMPLE: &[u8] = b"00001 03399 01 00 00 034 023 024 027 02 00 000 0098 1553 0000 00.00 11 0 060 030 080 030 58.40 000 120 0 0000";
 
-    fn full_cycle() -> Cycle {
+    pub fn full_cycle() -> Cycle {
         Cycle {
-            mode: Some(parse_qmod(b"B").unwrap()),
-            qpigs: Some(parse_qpigs(SAMPLE).unwrap()),
-            qpigs2: Some(parse_qpigs2(b"05.4 212.5 01156 ").unwrap()),
-            qpiws: Some(parse_qpiws(b"000001000000000001000000000000000000").unwrap()),
-            q1: Some(parse_q1(Q1_SAMPLE).unwrap()),
-            link: Link { connected_seconds: 90, discarded_frames: 2, unsupported_commands: 0 },
+            mode: parse_qmod(b"B").unwrap(),
+            qpigs: parse_qpigs(SAMPLE).unwrap(),
+            qpigs2: parse_qpigs2(b"05.4 212.5 01156 ").unwrap(),
+            qpiws: parse_qpiws(b"000001000000000001000000000000000000").unwrap(),
+            q1: parse_q1(Q1_SAMPLE).unwrap(),
+            link: Link {
+                connected_seconds: 90,
+                discarded_frames: 2,
+                unsupported_commands: 1,
+                invalid_measurements: 4,
+            },
         }
     }
 
@@ -288,44 +275,26 @@ mod tests {
         assert_eq!(body(&record, "fan_speed_percent"), Value::Int(98));
         assert_eq!(body(&record, "charge_stage_code"), Value::str("11"));
         assert_eq!(body(&record, "charge_stage"), Value::str("bulk"));
+        assert_eq!(body(&record, "link_connected_seconds"), Value::Int(90));
+        assert_eq!(body(&record, "link_discarded_frames"), Value::Int(2));
+        assert_eq!(body(&record, "link_unsupported_commands"), Value::Int(1));
+        assert_eq!(body(&record, "link_invalid_measurements"), Value::Int(4));
     }
 
-    /// The same as for a mode: the code is published even when there is no name for it.
+    /// A code is published even when there is no name for it.
     #[test]
-    fn a_charge_stage_without_a_name_is_still_recorded_by_its_code() {
+    fn a_mode_or_charge_stage_without_a_name_is_still_recorded_by_its_code() {
         let payload = [&Q1_SAMPLE[..68], b"14", &Q1_SAMPLE[70..]].concat();
-        let cycle = Cycle { q1: Some(parse_q1(&payload).unwrap()), ..full_cycle() };
+        let cycle = Cycle {
+            mode: parse_qmod(b"Z").unwrap(),
+            q1: parse_q1(&payload).unwrap(),
+            ..full_cycle()
+        };
         let record = status_record(&cycle);
+        assert_eq!(body(&record, "mode_code"), Value::str("Z"));
+        assert_eq!(body(&record, "mode"), Value::Null);
         assert_eq!(body(&record, "charge_stage_code"), Value::str("14"));
         assert_eq!(body(&record, "charge_stage"), Value::Null);
-    }
-
-    /// The property that makes a query stable across hosts and firmwares: the key set does not
-    /// depend on what this cycle managed to read.
-    #[test]
-    fn a_failed_command_nulls_its_keys_rather_than_removing_them() {
-        let full = status_record(&full_cycle());
-        let empty = status_record(&Cycle::default());
-
-        let keys = |record: &Record| -> Vec<String> {
-            record.body.iter().map(|(key, _)| key.clone()).collect()
-        };
-        assert_eq!(keys(&full), keys(&empty));
-
-        // The link counters are the exception: they are this process's own state, always known.
-        assert_eq!(body(&empty, "pv2_voltage_volts"), Value::Null);
-        assert_eq!(body(&empty, "warnings_raw"), Value::Null);
-        assert_eq!(body(&empty, "link_discarded_frames"), Value::Int(0));
-    }
-
-    /// The QPIGS2-unsupported case specifically: pv1 keeps its values while pv2 goes null.
-    #[test]
-    fn an_unsupported_qpigs2_nulls_only_the_second_string() {
-        let cycle = Cycle { qpigs2: None, ..full_cycle() };
-        let record = status_record(&cycle);
-        assert_eq!(body(&record, "pv1_voltage_volts"), Value::Double(196.4));
-        assert_eq!(body(&record, "pv2_voltage_volts"), Value::Null);
-        assert_eq!(body(&record, "pv2_charging_power_watts"), Value::Null);
     }
 
     #[test]
@@ -347,10 +316,7 @@ mod tests {
 
     #[test]
     fn a_healthy_unit_emits_no_flag_records_at_all() {
-        let cycle = Cycle {
-            qpiws: Some(parse_qpiws(&[b'0'; 36]).unwrap()),
-            ..Default::default()
-        };
+        let cycle = Cycle { qpiws: parse_qpiws(&[b'0'; 36]).unwrap(), ..full_cycle() };
         assert!(flag_records(&cycle).is_empty());
         assert_eq!(body(&status_record(&cycle), "warnings_asserted_count"), Value::Int(0));
     }
@@ -359,20 +325,18 @@ mod tests {
     fn the_inverter_fault_bit_is_promoted_onto_the_status_record() {
         let mut bits = [b'0'; 36];
         bits[1] = b'1';
-        let cycle =
-            Cycle { qpiws: Some(parse_qpiws(&bits).unwrap()), ..Default::default() };
+        let cycle = Cycle { qpiws: parse_qpiws(&bits).unwrap(), ..full_cycle() };
         assert_eq!(body(&status_record(&cycle), "inverter_fault"), Value::Bool(true));
     }
 
     #[test]
-    fn identity_attributes_are_prefixed_and_skip_what_was_not_read() {
+    fn identity_attributes_are_prefixed() {
         let attributes = identity_attributes(
             "platform-xhci-hcd.0-usb-0:1:1.0-port0",
             Some("usb-1a86_USB2.0-Ser_-if00-port0"),
             &[
-                ("serial_number", Some("92932210103714".to_owned())),
-                ("model", Some("MKS2-8000".to_owned())),
-                ("firmware_panel", None),
+                ("serial_number", "92932210103714".to_owned()),
+                ("model", "MKS2-8000".to_owned()),
             ],
         );
         assert_eq!(

@@ -265,7 +265,7 @@ impl Transport for SerialPort {
                 }
             }
             // A frame that grows without ever terminating is a desynchronised line, not a long
-            // response: the longest documented frame is 110 bytes.
+            // response: the longest documented frame is 143 bytes.
             if frame.len() > 512 {
                 return Ok(Some(frame));
             }

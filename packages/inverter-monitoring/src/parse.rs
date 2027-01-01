@@ -4,7 +4,7 @@
 //! first. protocol.md asks for exactly this: the widths are the firmware's ABI, so a field that
 //! is one character wider than documented means the unit changed, and the honest response is to
 //! reject the frame rather than to `parseFloat` whatever landed at the old offset. A rejected
-//! frame costs one cycle of nulls; a silently misread one poisons the history.
+//! frame costs one cycle; a silently misread one poisons the history.
 
 /// Operating mode, `QMOD`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,6 +162,35 @@ pub fn parse_qpigs(payload: &[u8]) -> Result<Qpigs, String> {
 pub fn is_all_zero(payload: &[u8]) -> bool {
     let mut digits = payload.iter().filter(|byte| byte.is_ascii_digit()).peekable();
     digits.peek().is_some() && digits.all(|digit| *digit == b'0')
+}
+
+/// `QPGS0`, parallel information. Only whether the unit has finished booting is read from it: the
+/// rest repeats other commands.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Qpgs0 {
+    pub booted: bool,
+}
+
+pub const QPGS0_LEN: usize = 139;
+
+/// The serial number is all zeroes until the unit has finished booting.
+///
+/// Looked at before the length, because some of the answers from before that are a byte short.
+pub fn parse_qpgs0(payload: &[u8]) -> Result<Qpgs0, String> {
+    if field(payload, 2, 14)?.bytes().all(|byte| byte == b'0') {
+        return Ok(Qpgs0 { booted: false });
+    }
+    expect_len("QPGS0", payload, QPGS0_LEN)?;
+    expect_spaces(
+        "QPGS0",
+        payload,
+        &[
+            1, 16, 18, 21, 27, 33, 39, 45, 50, 55, 59, 64, 68, 72, 78, 82, 88, 94, 98, 107, 109,
+            111, 115, 119, 123, 126, 130, 136,
+        ],
+    )?;
+    integer(payload, 2, 14)?;
+    Ok(Qpgs0 { booted: true })
 }
 
 /// `QPIGS2`, PV2 status. Three fields and a trailing space, 17 bytes.
@@ -585,6 +614,39 @@ mod tests {
     fn qpiws_rejects_anything_that_is_not_a_bit() {
         assert!(parse_qpiws(b"00000200000000000000000000000000000").is_err());
         assert!(parse_qpiws(b"0000").is_err());
+    }
+
+    /// The capture from protocol.md.
+    const QPGS0_SAMPLE: &[u8] = b"0 92932210103714 B 00 000.0 00.00 229.9 50.00 0735 0171 009 52.4 000 062 090.0 000 00735 00171 002 10100110 0 2 080 120 030 00 000 091.0 01";
+
+    #[test]
+    fn a_qpgs0_with_a_serial_number_is_from_a_booted_unit() {
+        assert_eq!(QPGS0_SAMPLE.len(), QPGS0_LEN);
+        assert_eq!(parse_qpgs0(QPGS0_SAMPLE), Ok(Qpgs0 { booted: true }));
+    }
+
+    /// Both lengths the deployed unit sends while it boots, 138 and 139 bytes.
+    #[test]
+    fn a_qpgs0_without_a_serial_number_is_from_a_booting_unit() {
+        let empty = b"0 00000000000000 P 00 000.0 00.00 000.0 00.00 0000 0000 000 00.0 000 000 000.0 000 00000 00000 000 00000000 0 0 000 000 000 00 000 000.0 00";
+        assert_eq!(empty.len(), QPGS0_LEN);
+        assert_eq!(parse_qpgs0(empty), Ok(Qpgs0 { booted: false }));
+        assert_eq!(parse_qpgs0(&empty[..138]), Ok(Qpgs0 { booted: false }));
+    }
+
+    #[test]
+    fn a_qpgs0_with_moved_or_odd_fields_is_rejected() {
+        assert!(parse_qpgs0(&QPGS0_SAMPLE[..138]).is_err());
+        assert!(parse_qpgs0(&[0; QPGS0_LEN]).is_err());
+        assert!(parse_qpgs0(b"").is_err());
+        let mut shifted = QPGS0_SAMPLE.to_vec();
+        shifted.insert(0, b'0');
+        shifted.pop();
+        assert_eq!(shifted.len(), QPGS0_LEN);
+        assert!(parse_qpgs0(&shifted).is_err());
+        let mut odd = QPGS0_SAMPLE.to_vec();
+        odd[5] = b'x';
+        assert!(parse_qpgs0(&odd).is_err());
     }
 
     /// The capture from protocol.md.

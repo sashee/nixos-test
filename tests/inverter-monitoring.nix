@@ -36,7 +36,7 @@ let
   intervalSeconds = 5;
 
   # The identity re-read, which at the production hour no test could reach. Several poll cycles
-  # rather than one, so the refresh is visibly a separate event from the cycle it follows.
+  # rather than one, so that not every cycle starts with a refresh.
   staticRefreshSeconds = 15;
 
   invSocket = "/tmp/inverter-monitoring-test-inverter.sock";
@@ -199,11 +199,6 @@ nixpkgs.lib.nixos.runTest {
         return f"05.4 212.5 {pv2} ".encode()
 
 
-    def zeroed(payload):
-        # What the deployed unit sends for QPIGS while it restarts: the layout, and no reading.
-        return bytes(ord("0") if chr(b).isdigit() else b for b in payload)
-
-
     CLEAR = b"0" * 36
 
     # What the deployed unit answered on 2026-12-31.
@@ -211,10 +206,14 @@ nixpkgs.lib.nixos.runTest {
         b"00001 03424 01 00 00 021 030 025 019 02 00 000 0030 0066 0000 00.00 11 0 060 "
         b"030 080 030 58.40 000 120 0 0000"
     )
-    # Temporary: only the weak-light probes ask for this one.
     QPGS0 = (
         b"0 92932210103714 B 00 000.0 00.00 229.8 50.00 0574 0121 007 52.4 000 062 "
         b"090.0 000 00574 00121 001 10100110 0 2 080 120 030 00 000 091.2 00"
+    )
+    # And what it answers near the end of a boot, when most other commands are back to normal.
+    QPGS0_BOOTING = (
+        b"0 00000000000000 P 00 000.0 00.00 000.0 00.00 0000 0000 000 00.0 000 000 "
+        b"000.0 000 00000 00000 000 00000000 0 0 000 000 000 00 000 000.0 00"
     )
     # How long the unit takes over an answer. Nowhere near what 2400 baud costs, which is up to
     # two thirds of a second and would leave the probes no time between two cycles here. But not
@@ -233,16 +232,11 @@ nixpkgs.lib.nixos.runTest {
         # The identity is a switch too, because "read once at connect" and "re-read on the
         # refresh" are indistinguishable while the answers never change.
         "serial": b"92932210103714",
+        "model_code": b"044",
         "nak_qpigs2": False,
-        "nak_qpgs0": False,
+        "nak_qmn": False,
         "corrupt_next_qpigs": False,
-        # A restart that begins mid-cycle: the first QMOD and QPIGS answer normally, the second
-        # ones do not. Which one is "second" is read off the command before it -- the producer's
-        # sequence is QMOD QPIGS QPIGS2 QPIWS QPIGS QMOD Q1, so the second QPIGS is the one straight
-        # after QPIWS and the second QMOD the one straight after a QPIGS.
-        "zero_second_qpigs": False,
-        "power_on_second_qmod": False,
-        "last": b"",
+        "booting": False,
         "mute": False,
     }
     # Not in `state`: the driver type-checks this script, and a set sharing a dict with bytes
@@ -253,8 +247,6 @@ nixpkgs.lib.nixos.runTest {
 
     def respond(command):
         with lock:
-            previous = state["last"]
-            state["last"] = command
             # The unplugged-cable case: the port is still open, the device says nothing.
             if state["mute"]:
                 return None
@@ -265,16 +257,12 @@ nixpkgs.lib.nixos.runTest {
             if command == b"QVFW3":
                 return frame(b"VERFW:00012.21")
             if command == b"QMN":
-                return frame(b"MKS2-8000")
+                return frame(b"NAK") if state["nak_qmn"] else frame(b"MKS2-8000")
             if command == b"QGMN":
-                return frame(b"044")
+                return frame(state["model_code"])
             if command == b"QMOD":
-                if state["power_on_second_qmod"] and previous == b"QPIGS":
-                    return frame(b"P")
                 return frame(state["mode"])
             if command == b"QPIGS":
-                if state["zero_second_qpigs"] and previous == b"QPIWS":
-                    return frame(zeroed(state["qpigs"]))
                 built = frame(state["qpigs"])
                 if state["corrupt_next_qpigs"]:
                     state["corrupt_next_qpigs"] = False
@@ -291,7 +279,7 @@ nixpkgs.lib.nixos.runTest {
             if command == b"Q1":
                 return frame(Q1)
             if command == b"QPGS0":
-                return frame(b"NAK") if state["nak_qpgs0"] else frame(QPGS0)
+                return frame(QPGS0_BOOTING if state["booting"] else QPGS0)
         return None
 
 
@@ -460,6 +448,31 @@ nixpkgs.lib.nixos.runTest {
         )
 
 
+    def asked_again(command, times=1):
+        """Wait until the producer has sent `command` `times` more times, each in its own cycle.
+
+        For switches whose effect is that nothing is published: there is no record to wait for, and
+        by design no log line either.
+        """
+        for _ in range(times):
+            with lock:
+                seen.discard(command)
+            retry(lambda _: command in seen)
+
+
+    def assert_nothing_is_published(why):
+        """Nothing new reaches the store over several cycles, and returns how many records it has.
+
+        A record from a cycle that ended before the switch can still be on its way through the
+        collector, so that one is given time to land first.
+        """
+        machine.sleep(INTERVAL + 3)
+        settled = len(statuses())
+        machine.sleep(3 * INTERVAL)
+        assert len(statuses()) == settled, why
+        return settled
+
+
     def wait_for_log(cursor, text):
         machine.wait_until_succeeds(
             "journalctl -u inverter-monitoring.service --no-pager "
@@ -494,7 +507,7 @@ nixpkgs.lib.nixos.runTest {
 
 
     def assert_no_partial_records():
-        """No stored status record is missing a reading.
+        """No stored status record is missing a reading, or the unit's identity.
 
         An invalid cycle is not published at all, so a record with some of its readings null
         would be a cycle that went wrong getting through anyway -- the very thing the rules are
@@ -506,6 +519,10 @@ nixpkgs.lib.nixos.runTest {
                 "mode", "battery_voltage_volts", "pv2_voltage_volts", "warnings_raw", "charge_stage"
             ]:
                 assert body[key] is not None, f"published with {key} null: {body}"
+            attributes = row["attributes"]
+            for key in ["serial_number", "firmware", "firmware_panel", "model", "model_code"]:
+                name = f"resource.attributes.inverter.{key}"
+                assert name in attributes, f"published without {key}: {attributes}"
 
 
     def links_of(tty, kind):
@@ -589,7 +606,7 @@ nixpkgs.lib.nixos.runTest {
         # answers the command set, so having been asked for them at all is the proof.
         with lock:
             asked = set(seen)
-        assert {"QID", "QPIGS", "QPIWS"} <= asked, asked
+        assert {"QID", "QPGS0", "QPIGS", "QPIWS"} <= asked, asked
 
         inverter_port = latest()["attributes"]["resource.attributes.inverter.device"]
         assert inverter_port in distinct_ports, (
@@ -742,6 +759,7 @@ nixpkgs.lib.nixos.runTest {
         assert body["fan_speed_percent"] == 30, body
         assert body["charge_stage_code"] == "11", body
         assert body["charge_stage"] == "bulk", body
+        assert "link_invalid_measurements" in body, body
         # A healthy unit: no warning bits, and therefore no flag records at all.
         assert body["warnings_asserted_count"] == 0, body
         assert body["warnings_raw"] == "0" * 36, body
@@ -804,30 +822,26 @@ nixpkgs.lib.nixos.runTest {
         assert len(flags()) == settled, "flag records are still being emitted after recovery"
 
     # The central claim of the failure taxonomy, and the reason the spec's two statements about
-    # failure could not both be taken literally: a corrupt frame costs its cycle -- logged, not
+    # failure could not both be taken literally: a corrupt frame costs its cycle -- counted, not
     # published -- and not fifteen minutes of darkness.
     with subtest("a corrupt frame invalidates its cycle without restarting the service"):
         before_restarts = restarts()
-        baseline = latest()["body"]["link_discarded_frames"]
-        cursor = journal_cursor()
+        baseline = latest()["body"]
         with lock:
             state["corrupt_next_qpigs"] = True
 
         # Counted on the next cycle that IS published; the invalid one never is.
         def corrupted(_):
-            return latest()["body"]["link_discarded_frames"] > baseline
+            return latest()["body"]["link_discarded_frames"] > baseline["link_discarded_frames"]
 
         retry(corrupted)
+        body = latest()["body"]
+        for counter in ["link_discarded_frames", "link_invalid_measurements"]:
+            assert body[counter] > baseline[counter], (counter, baseline, body)
         machine.succeed("systemctl is-active --quiet inverter-monitoring.service")
         assert restarts() == before_restarts, (
             f"the service restarted over a bad CRC ({before_restarts} -> {restarts()})"
         )
-
-        log = journal_since(cursor)
-        assert "invalid cycle started at" in log, log
-        assert "CRC mismatch" in log, log
-        # Logged whole: the commands after the bad frame were still sent, and answered.
-        assert "QMOD#2" in log, log
         assert_no_partial_records()
 
     # The deployed unit NAKs QPIGS2 around a restart, then answers it normally. A producer that
@@ -835,67 +849,47 @@ nixpkgs.lib.nixos.runTest {
     # the Pi. Now a NAK costs its whole cycle, and still only that cycle.
     with subtest("a NAK invalidates its cycle without failing the run, and does not latch"):
         before_restarts = restarts()
-        naks = latest()["body"]["link_unsupported_commands"]
-        cursor = journal_cursor()
+        baseline = latest()["body"]
         with lock:
             state["nak_qpigs2"] = True
-
-        wait_for_log(cursor, "QPIGS2 answered NAK")
-
+        asked_again("QPIGS2")
         with lock:
             state["nak_qpigs2"] = False
-            # Cleared so its reappearance proves a re-send after the NAK.
-            seen.discard("QPIGS2")
 
-        def answered_again(_):
-            body = latest()["body"]
-            return (
-                body["link_unsupported_commands"] > naks
-                and body["pv2_voltage_volts"] == 212.5
-            )
-
-        retry(answered_again)
+        # Published again, which takes an answer to QPIGS2 and so a re-send after the NAK.
+        retry(lambda _: (
+            latest()["body"]["link_unsupported_commands"] > baseline["link_unsupported_commands"]
+        ))
         body = latest()["body"]
+        assert body["link_invalid_measurements"] > baseline["link_invalid_measurements"], body
+        assert body["pv2_voltage_volts"] == 212.5, body
         assert body["pv2_current_amps"] == 5.4, body
         assert body["pv2_charging_power_watts"] == 1156, body
-        with lock:
-            assert "QPIGS2" in seen, "pv2 came back without QPIGS2 being re-sent"
         assert restarts() == before_restarts, "the service restarted over a NAK"
         assert_no_partial_records()
 
-    # What the deployed unit does at dusk and dawn: it restarts itself while being polled, and
-    # the restart can begin after the first QPIGS has already answered normally. The second QPIGS
-    # and the second QMOD are what catch that -- and once caught, nothing of the cycle may be
-    # published, not even the half that looked fine.
-    with subtest("a restart that begins mid-cycle invalidates the cycle: logged, not published"):
+    # What the deployed unit does at dusk and dawn: it restarts itself over and over, and for about
+    # a second near the end of each boot everything looks normal except that QPIWS has no warnings
+    # in it. A cycle that falls there was published as a unit without warnings. Only the missing
+    # serial number in QPGS0 gives it away, which is the one thing this unit gets wrong here.
+    with subtest("a unit that is still booting is not published, however good the rest looks"):
         before_restarts = restarts()
+        baseline = latest()["body"]
         cursor = journal_cursor()
         with lock:
-            state["zero_second_qpigs"] = True
-            state["power_on_second_qmod"] = True
-
-        wait_for_log(cursor, "QPIGS#2 is all zeroes")
-        # A record from a cycle that ended before the switch can still be on its way through
-        # the collector. Let it land, and from then on nothing may.
-        machine.sleep(INTERVAL + 3)
-        settled = len(statuses())
-        machine.sleep(3 * INTERVAL)
-        assert len(statuses()) == settled, "a cycle with a restart in it was published"
-
-        log = journal_since(cursor)
-        assert "QMOD#2 is P (power on)" in log, log
-        # Every exchange is in the block, with its timing.
-        for name in ["QMOD#1", "QPIGS#1", "QPIGS2", "QPIWS", "QPIGS#2", "QMOD#2", "Q1"]:
-            assert name in log, f"{name} missing from the invalid-cycle log: {log}"
-        assert "sent +" in log and "received +" in log, log
-        # The first QPIGS answered normally, which is the case asking once could not catch.
-        assert '"000.0 00.0 226.7' in log, log
-        assert restarts() == before_restarts, "the service restarted over an invalid cycle"
-
+            state["booting"] = True
+        settled = assert_nothing_is_published("a cycle from a booting unit was published")
         with lock:
-            state["zero_second_qpigs"] = False
-            state["power_on_second_qmod"] = False
+            state["booting"] = False
+
         retry(lambda _: len(statuses()) > settled)
+        body = latest()["body"]
+        # Three whole intervals went by with nothing published.
+        assert body["link_invalid_measurements"] >= baseline["link_invalid_measurements"] + 3, body
+        # The counter is all the trace it leaves: at dusk and dawn this happens every minute.
+        log = journal_since(cursor)
+        assert "inverter-monitoring: " not in log, log
+        assert restarts() == before_restarts, "the service restarted over an invalid cycle"
         assert_no_partial_records()
 
     # Temporary, like the feature: see packages/inverter-monitoring/src/weak_light.rs. The odd
@@ -906,7 +900,7 @@ nixpkgs.lib.nixos.runTest {
         assert "weak-light" not in sunny, f"probed in full sun: {sunny}"
 
         before_restarts = restarts()
-        naks = latest()["body"]["link_unsupported_commands"]
+        baseline = latest()["body"]
         cursor = journal_cursor()
         with lock:
             # 49 W over the two strings, one under the threshold.
@@ -914,48 +908,49 @@ nixpkgs.lib.nixos.runTest {
             state["qpigs2"] = qpigs2(pv2="00029")
         wait_for_log(cursor, "weak-light probes started at")
 
-        # The cycles are invalid from here on, so what keeps the probing up is the last VALID one.
-        # The probes get a NAK of their own, from the one command the cycles do not send.
-        with lock:
-            state["nak_qpigs2"] = True
-            state["nak_qpgs0"] = True
+        # A NAK to one of the probed commands. Of the cycles, only a refresh of the static data asks
+        # for it too: that one fails, and is tried again and again until the NAKs stop. The probing
+        # goes on all the while, because what it goes by is the last VALID cycle.
         nak_cursor = journal_cursor()
+        with lock:
+            state["nak_qmn"] = True
         retry(lambda _: sum(
             any(answer == "NAK" for _, _, _, answer in probes)
             for _, probes in probe_lines(nak_cursor)
         ) >= 3)
+        machine.sleep(${toString staticRefreshSeconds})
         with lock:
-            state["nak_qpigs2"] = False
-            state["nak_qpgs0"] = False
+            state["nak_qmn"] = False
 
-        # The counters moved by the cycles' own NAKs. Read off a record from after them all: only
-        # a valid cycle is published, and there is none while QPIGS2 is refused.
-        retry(lambda _: latest()["body"]["link_unsupported_commands"] > naks)
+        # The counters moved by the cycles' own NAKs, one each at most, and by none of the probes'.
+        retry(lambda _: (
+            latest()["body"]["link_unsupported_commands"] > baseline["link_unsupported_commands"]
+        ))
         published = latest()["body"]
         assert published["pv1_charging_power_watts"] == 20, published
         assert published["pv2_charging_power_watts"] == 29, published
-        invalid = journal_since(cursor).count("invalid cycle started at")
         lines = probe_lines(cursor)
         answers = [probe for _, probes in lines for probe in probes]
         probe_naks = sum(answer == "NAK" for _, _, _, answer in answers)
-        assert invalid > 0 and probe_naks > 0, (invalid, probe_naks)
-        assert published["link_unsupported_commands"] == naks + invalid, (
-            f"{naks} -> {published['link_unsupported_commands']} NAKs over {invalid} invalid "
-            f"cycles and {probe_naks} NAKed probes"
+        naks, invalid = (
+            published[counter] - baseline[counter]
+            for counter in ["link_unsupported_commands", "link_invalid_measurements"]
         )
+        assert naks <= invalid, f"{naks} NAKs over {invalid} invalid cycles"
+        assert probe_naks > naks, f"{probe_naks} NAKed probes, {naks} counted"
 
-        # Rounds of the same four commands, not always in the same order, with their answers.
+        # Rounds of the same six commands, not always in the same order, with their answers.
         rounds = [
-            tuple(command for command, _, _, _ in probes[at:at + 4])
+            tuple(command for command, _, _, _ in probes[at:at + 6])
             for _, probes in lines
-            for at in range(0, len(probes) - 3, 4)
+            for at in range(0, len(probes) - 5, 6)
         ]
         assert rounds, f"no gap was long enough for a whole round: {lines}"
         for commands in rounds:
-            assert set(commands) == {"QMOD", "QPIGS", "QPIWS", "QPGS0"}, commands
+            assert set(commands) == {"QPGS0", "QID", "QVFW", "QVFW3", "QMN", "QGMN"}, commands
         assert len(set(rounds)) > 1, f"{len(rounds)} rounds, all of them {rounds[0]}"
         answered = {(command, answer) for command, _, _, answer in answers}
-        assert ("QMOD", '"B"') in answered, answered
+        assert ("QGMN", '"044"') in answered, answered
         assert ("QPGS0", f'"{QPGS0.decode()}"') in answered, answered
 
         # One command at a time, none in the last 3 seconds before a cycle, and one entry for the
@@ -999,7 +994,7 @@ nixpkgs.lib.nixos.runTest {
             ) == "92932210109999"
 
         # No restart and no reconnect anywhere in here: the refresh happens inside the running
-        # session, between two ordinary poll cycles.
+        # session, at the start of an ordinary poll cycle.
         before_restarts = restarts()
         retry(reidentified)
         assert restarts() == before_restarts, "the identity changed by way of a restart"
@@ -1011,6 +1006,34 @@ nixpkgs.lib.nixos.runTest {
         attributes = latest()["attributes"]
         assert attributes["resource.attributes.inverter.model"] == "MKS2-8000", attributes
         assert attributes["resource.attributes.inverter.firmware"] == "VERFW:00072.04", attributes
+
+    # On 2026-12-14 the deployed unit restarted during a refresh. Two commands got no answer, and
+    # the next one a default from the booting unit: `043`, which reads like any model code. All of
+    # it was kept, and was on every record for the next hour.
+    with subtest("a refresh that goes wrong is discarded whole and tried again in the next cycle"):
+        before_restarts = restarts()
+        with lock:
+            state["nak_qmn"] = True
+            state["model_code"] = b"043"
+        # Once may be the refresh that was due anyway. Twice more, a cycle apart each, is a retry:
+        # the next one due is several cycles away.
+        asked_again("QMN")
+        started = time.monotonic()
+        asked_again("QMN", times=2)
+        waited = time.monotonic() - started
+        # Two refreshes on schedule would be ${toString (2 * staticRefreshSeconds)}s.
+        assert waited < ${toString staticRefreshSeconds} + INTERVAL, f"two retries took {waited:.0f}s"
+
+        settled = assert_nothing_is_published("published on top of a failed refresh")
+        with lock:
+            state["nak_qmn"] = False
+            state["model_code"] = b"044"
+        retry(lambda _: len(statuses()) > settled)
+
+        codes = {row["attributes"]["resource.attributes.inverter.model_code"] for row in statuses()}
+        assert codes == {"044"}, codes
+        assert restarts() == before_restarts, "the service restarted over a failed refresh"
+        assert_no_partial_records()
 
     with subtest("the producer is watched by the other producer"):
         # A long-running unit, so `active` means something -- which is why this one can be in
@@ -1038,7 +1061,7 @@ nixpkgs.lib.nixos.runTest {
 
     # The other half of the taxonomy. A unit that stops answering entirely -- the cable pulled,
     # the adapter wedged, or the deployed unit's controller going dark at dusk -- is the case that
-    # SHOULD cost a restart: nothing this process can do will fix it. One silent cycle is enough;
+    # SHOULD cost a restart: nothing this process can do will fix it. One silent read is enough;
     # the spec's "every failure exits the unit" has no threshold.
     with subtest("a unit that goes silent ends the run so systemd can start it over"):
         # The wait is shortened here and only here. A runtime drop-in rather than a config
@@ -1065,9 +1088,7 @@ nixpkgs.lib.nixos.runTest {
             timeout=180,
         )
         journal = machine.succeed("journalctl -u inverter-monitoring.service --no-pager")
-        assert "answered nothing" in journal, journal
-        # The silent cycle is logged like any invalid one before the run ends on it.
-        assert "no answer by" in journal, journal
+        assert "no valid answer" in journal, journal
 
         # And it comes back on its own once the unit does: the restart is a recovery path, not
         # a tombstone. Counted from here: the silence published nothing, and anything posted
@@ -1145,9 +1166,8 @@ nixpkgs.lib.nixos.runTest {
             or "No such device" in after
             or "the port hung up" in after
         ), after
-        # And it got there without waiting out a single response timeout or counting a silent cycle,
-        # which is what it would have done had the disconnect read as a mute unit.
-        assert "timed out after" not in after, after
-        assert "answered nothing" not in after, after
+        # And not by way of a read without a single valid answer, which is what it would have ended
+        # on had the disconnect read as a mute unit.
+        assert "no valid answer" not in after, after
   '';
 }

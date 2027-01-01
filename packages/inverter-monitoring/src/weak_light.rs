@@ -1,25 +1,25 @@
-//! Weak-light probing. **Temporary**: it exists to find out how the unit's answers change around
-//! dawn and dusk, and goes away once that is known. To remove it, delete this file, its `mod` line,
-//! its block in `main::run` and `Command::Qpgs0`.
+//! Weak-light probing. **Temporary**: it exists to find out whether the static data can be trusted
+//! once `QPGS0` can, and goes away once that is known. To remove it, delete this file, its `mod`
+//! line and its block in `main::run`.
 //!
-//! The deployed unit restarts itself when PV is too weak to hold it up. A cycle a minute catches
-//! single moments of that, never the sequence. So while PV is weak, the time between two cycles is
-//! filled with commands, in random order so that no answer is always seen in the wake of the same
-//! other one. The answers go to the log and nowhere else: not to the published measurements, and
-//! not to the link counters.
+//! The deployed unit restarts itself when PV is too weak to hold it up, and while it boots some of
+//! its answers are zeroes or defaults with a valid CRC. The serial number in `QPGS0` comes back
+//! after everything in a measurement, which is why it is asked first. Whether it also comes back
+//! after the five identity commands has not been measured -- and for `QGMN`, whose default reads
+//! like a real model code, nothing else would show it.
 //!
-//! After a restart `QPIWS` still answers all zeroes for a moment when `QMOD` and `QPIGS` are back
-//! to normal, and nothing in the answer gives that away. Two open questions: how long after `QPIGS`
-//! it fills in, and whether `QPGS0` does so before it or after it. The serial number in `QPGS0` is
-//! all zeroes until then, so it could tell when `QPIWS` can be trusted.
+//! A cycle a minute catches single moments of a boot, never the sequence. So while PV is weak, the
+//! time between two cycles is filled with commands, in random order so that no answer is always
+//! seen in the wake of the same other one. The answers go to the log and nowhere else: not to the
+//! published measurements, and not to the link counters.
 
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::discover::shuffle;
 use crate::port::Transport;
-use crate::protocol::Command;
+use crate::protocol::{Command, STATIC_COMMANDS};
 use crate::record::Cycle;
-use crate::{describe_answer, exchange, shuffle_seed, unix_seconds, Exchange, Polled};
+use crate::{exchange, shuffle_seed, Answer};
 
 /// Total PV power below which the light counts as weak.
 const WEAK_PV_WATTS: i64 = 50;
@@ -28,13 +28,29 @@ const WEAK_PV_WATTS: i64 = 50;
 /// probe that is never answered is still given up on before the cycle is due.
 const STOP_BEFORE: Duration = Duration::from_secs(3);
 
-/// Sent in every round. Besides the two in question, `QMOD` and `QPIGS`, which recover first and
-/// so give each restart a start to measure from.
-const ROUND: [Command; 4] = [Command::Qmod, Command::Qpigs, Command::Qpiws, Command::Qpgs0];
+/// Sent in every round: exactly what a read of the static data sends, in any order.
+const ROUND: [Command; 6] = STATIC_COMMANDS;
 
-/// Total PV power of a cycle, over both strings. A valid cycle always has both.
-pub fn pv_watts(cycle: &Cycle) -> Option<i64> {
-    Some(cycle.qpigs.as_ref()?.pv1_charging_power + cycle.qpigs2.as_ref()?.pv2_charging_power)
+/// One probe and what came back, timed from the start of the run.
+#[derive(Debug)]
+struct Exchange {
+    command: Command,
+    sent: Duration,
+    /// When the answer arrived, or when waiting for it was given up.
+    received: Duration,
+    answer: Answer,
+}
+
+/// Everything one [`run`] collected.
+#[derive(Debug)]
+pub struct Probes {
+    started_at: SystemTime,
+    exchanges: Vec<Exchange>,
+}
+
+/// Total PV power of a cycle, over both strings.
+pub fn pv_watts(cycle: &Cycle) -> i64 {
+    cycle.qpigs.pv1_charging_power + cycle.qpigs2.pv2_charging_power
 }
 
 /// Whether to probe, given the PV power of the last valid cycle. Without one there is no telling
@@ -57,7 +73,7 @@ pub fn run<T: Transport>(
     transport: &mut T,
     timeout: Duration,
     next_cycle: Instant,
-) -> (Polled, Result<(), String>) {
+) -> (Probes, Result<(), String>) {
     let started_at = SystemTime::now();
     let origin = Instant::now();
     let mut exchanges = Vec::new();
@@ -83,14 +99,14 @@ pub fn run<T: Transport>(
         }
     }
 
-    (Polled { started_at, exchanges }, outcome)
+    (Probes { started_at, exchanges }, outcome)
 }
 
 /// Everything one [`run`] collected, as a single line. `None` if it had no time to send anything.
 ///
 /// One line because the journal stores one entry per line, and on the deployed host's SD card
 /// it is the number of entries that costs, not their length.
-pub fn describe(probes: &Polled) -> Option<String> {
+pub fn describe(probes: &Probes) -> Option<String> {
     if probes.exchanges.is_empty() {
         return None;
     }
@@ -106,15 +122,51 @@ pub fn describe(probes: &Polled) -> Option<String> {
     ))
 }
 
+/// When a command was sent, when its answer came, and what the answer was.
+fn describe_answer(exchange: &Exchange) -> String {
+    let sent = exchange.sent.as_millis();
+    let at = exchange.received.as_millis();
+    match &exchange.answer {
+        Answer::Payload(payload) => format!("sent +{sent}ms received +{at}ms {}", render(payload)),
+        Answer::Nak => format!("sent +{sent}ms received +{at}ms NAK"),
+        Answer::TimedOut(after) => {
+            format!("sent +{sent}ms no answer by +{at}ms (timed out after {after:?})")
+        }
+        Answer::BadFrame { frame, error } => {
+            format!("sent +{sent}ms received +{at}ms bad frame ({error}): {}", hex(frame))
+        }
+    }
+}
+
+/// A wall-clock time as unix seconds, to the millisecond.
+fn unix_seconds(at: SystemTime) -> String {
+    at.duration_since(UNIX_EPOCH)
+        .map(|at| format!("{}.{:03}", at.as_secs(), at.subsec_millis()))
+        .unwrap_or_else(|_| "before the unix epoch".to_owned())
+}
+
+/// A payload as text when it is text, and as hex when it is not -- the case worth seeing exactly.
+fn render(payload: &[u8]) -> String {
+    if payload.iter().all(|byte| byte.is_ascii_graphic() || *byte == b' ') {
+        format!("{:?}", String::from_utf8_lossy(payload))
+    } else {
+        format!("hex {}", hex(payload))
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::time::UNIX_EPOCH;
 
     use super::*;
     use crate::discover::fake::FakePort;
+    use crate::parse::{parse_qpigs, parse_qpigs2};
     use crate::protocol::build_response;
-    use crate::Answer;
+    use crate::record::tests::full_cycle;
 
     const TIMEOUT: Duration = Duration::from_millis(1);
 
@@ -149,24 +201,22 @@ mod tests {
 
     #[test]
     fn pv_power_is_the_sum_of_both_strings() {
-        let qpigs = crate::parse::parse_qpigs(
+        let qpigs = parse_qpigs(
             b"000.0 00.0 226.7 50.0 0997 0825 012 429 54.20 041 080 0062 09.2 196.4 00.00 00000 00010110 00 00 00020 010",
         )
         .unwrap();
-        let qpigs2 = crate::parse::parse_qpigs2(b"00.1 212.5 00029 ").unwrap();
-        let cycle = Cycle { qpigs: Some(qpigs), qpigs2: Some(qpigs2), ..Cycle::default() };
-        assert_eq!(pv_watts(&cycle), Some(49));
-        assert_eq!(pv_watts(&Cycle::default()), None);
+        let qpigs2 = parse_qpigs2(b"00.1 212.5 00029 ").unwrap();
+        assert_eq!(pv_watts(&Cycle { qpigs, qpigs2, ..full_cycle() }), 49);
     }
 
     /// Over enough rounds every order turns up, none of them much more than the others.
     #[test]
     fn each_round_is_the_same_commands_in_an_order_of_its_own() {
-        const ORDERS: usize = 24;
-        const ROUNDS: usize = ORDERS * 200;
-        // Seeds as the clock would give them, in nanoseconds: the rounds are a bit under a second
-        // and a half apart.
-        let mut seeds = (0..).map(|round: u64| 1_798_560_224_102_345_678 + round * 1_400_123_457);
+        const ORDERS: usize = 720;
+        const ROUNDS: usize = ORDERS * 100;
+        // Seeds as the clock would give them, in nanoseconds: the rounds are a bit over a second
+        // apart.
+        let mut seeds = (0..).map(|round: u64| 1_798_560_224_102_345_678 + round * 1_150_123_457);
         let sent: Vec<Command> =
             rounds(move || seeds.next().unwrap()).take(ROUNDS * ROUND.len()).collect();
 
@@ -239,7 +289,7 @@ mod tests {
             received: at(received),
             answer,
         };
-        let probes = Polled {
+        let probes = Probes {
             started_at: UNIX_EPOCH + at(1_798_560_224_102),
             exchanges: vec![
                 probe(Command::Qpiws, 100, 308, Answer::Payload(b"000001".to_vec())),
