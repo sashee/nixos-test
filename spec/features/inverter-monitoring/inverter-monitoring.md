@@ -33,7 +33,7 @@
 ### Continuous monitoring
 
 * collects every minute
-* queries `QMOD`, `QPIGS`, `QPIGS2`, `QPIWS`, `QPIGS`, `QMOD`, in this order
+* queries `QMOD`, `QPIGS`, `QPIGS2`, `QPIWS`, `QPIGS`, `QMOD`, `Q1`, in this order
 * the measurement is populated from the first of each request type
 * mark the measurements as invalid if any of these happen:
     * any `QMOD` is `P`
@@ -99,6 +99,7 @@
     * load_on, charging, charging_scc, charging_ac, float_charge, switch_on,
         configuration_changed, scc_firmware_updated, add_sbu_priority_version,
         battery_voltage_to_steady_while_charging
+    * scc_temperature, inverter_temperature, inverter_battery_temperature, transformer_temperature, fan_speed: from `Q1`
     * warnings_raw, warnings_asserted_count, inverter_fault
     * link_connected_seconds, link_discarded_frames, link_unsupported_commands
 
