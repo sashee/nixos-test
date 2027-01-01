@@ -56,10 +56,12 @@ Request frames are constant — precomputed here so you never need to derive the
 | `QPIGS` | `51 50 49 47 53 B7 A9 0D` | 106 | General status / PV1 | live |
 | `QPIGS2` | `51 50 49 47 53 32 68 2D 0D` | 17 | PV2 status | live |
 | `QPIWS` | `51 50 49 57 53 B4 DA 0D` | 36 | Warning / fault bits | live |
+| `Q1` | `51 31 1B FC 0D` | 109 | Charger internals, temperatures, fan | live |
+| `QPGS0` | `51 50 47 53 30 3F DA 0D` | 139 | Parallel info, unit 0 | live |
 
 The five `static` commands only need to be read once at startup (or on reconnect) — they
 identify the unit and cannot change while it is powered. Poll only `QMOD`, `QPIGS`,
-`QPIGS2` and `QPIWS` on an interval.
+`QPIGS2`, `Q1`, and `QPIWS` on an interval.
 
 ## Identity commands
 
@@ -288,3 +290,136 @@ at payload offset `N`, left to right. `1` = asserted.
 | a34 | `unknown1` | unknown |
 | a35 | `unknown2` | unknown |
 
+### `Q1` — charger internals, temperatures and fan
+
+```
+→ 51 31 1B FC 0D                                               Q1<CRC><CR>
+← (00001 03399 01 00 00 034 023 024 027 02 00 000 0098 1553 0000 00.00 11 0 060 030 080 030 58.40 000 120 0 0000<CRC><CR>
+```
+
+**Not documented by Voltronic.** Names for fields 1–17 come from the `mpp-solar` project,
+fields 18–27 are inferred from `QBEQI`. The notes say what was checked on this unit.
+
+**Payload: 109 bytes when ready**, 27 space-separated fixed-width fields. Total frame 113
+bytes. Shorter while the inverter boots, see below.
+
+| # | Offset | Format | Field | Unit | Sample | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 0 | `NNNNN` | `absorb_time_remaining` | s | `00001` | never changed; meaning unconfirmed |
+| 2 | 6 | `NNNNN` | `float_time_remaining` | s | `03399` | name is wrong here: only changes at a reboot |
+| 3 | 12 | `NN` | `scc_communicating` | — | `01` | 1 = solar charger communicating; always `01` |
+| 4 | 15 | `NN` | `allow_scc_on` | — | `00` | always `00` |
+| 5 | 18 | `NN` | `charge_average_current` | — | `00` | always `00`, even at 47 A |
+| 6 | 21 | `NNN` | `scc_temperature` | °C | `034` | solar charger |
+| 7 | 25 | `NNN` | `inverter_temperature` | °C | `023` | |
+| 8 | 29 | `NNN` | `battery_temperature` | °C | `024` | probably a sensor inside the inverter |
+| 9 | 33 | `NNN` | `transformer_temperature` | °C | `027` | |
+| 10 | 37 | `NN` | `gpio13` | — | `02` | always `02` |
+| 11 | 40 | `NN` | `fan_locked` | — | `00` | always `00`; also `QPIWS` a10 |
+| 12 | 43 | `NNN` | reserved | — | `000` | always `000` |
+| 13 | 47 | `NNNN` | `fan_speed` | % | `0098` | seen 30–98; PWM setting, not a measured speed |
+| 14 | 52 | `NNNN` | `scc_charge_power` | W | `1553` | PV1 only, same as `QPIGS` field 20 |
+| 15 | 57 | `NNNN` | `parallel_warning` | — | `0000` | always `0000` |
+| 16 | 62 | `NN.NN` | `sync_frequency` | Hz | `00.00` | always `00.00` |
+| 17 | 68 | `NN` | `charge_stage` | — | `11` | see below |
+| 18 | 71 | `N` | equalization enabled | — | `0` | |
+| 19 | 73 | `NNN` | equalization time | min | `060` | |
+| 20 | 77 | `NNN` | equalization period | day | `030` | |
+| 21 | 81 | `NNN` | equalization max current | A | `080` | |
+| 22 | 85 | `NNN` | reserved | — | `030` | |
+| 23 | 89 | `NN.NN` | equalization voltage | V | `58.40` | |
+| 24 | 95 | `NNN` | reserved | — | `000` | `QBEQI` reports `224` here |
+| 25 | 99 | `NNN` | equalization timeout | min | `120` | |
+| 26 | 103 | `N` | equalization active | — | `0` | |
+| 27 | 105 | `NNNN` | equalization elapsed | h | `0000` | |
+
+Field 17 — charge stage:
+
+| Code | Stage | Seen on this unit |
+| --- | --- | --- |
+| `10` | not charging | yes |
+| `11` | bulk | yes |
+| `12` | absorb | no |
+| `13` | float | no |
+
+`QPIGS` field 12 (`inverter_heat_sink_temperature`) is the highest of fields 6–9, so it
+switches between sensors as conditions change.
+
+**While the inverter boots**, `Q1` answers with valid frames that hold no data, in this order:
+
+1. 47 bytes, 13 fields, all zero: `00 00 00 000 000 000 000 00 00 000 0000 0000 00`
+2. 109 bytes of `0x00`: not ASCII, no spaces, CRC valid
+3. the normal payload
+
+A `Q1` answer is ready only if it has 27 fields and `charge_stage` is not `00`. In 91 observed
+boots `QPIWS` was never still all zero after `Q1` was ready.
+
+### `QPGS0` — parallel information, unit 0
+
+```
+→ 51 50 47 53 30 3F DA 0D                                      QPGS0<CRC><CR>
+← (0 92932210103714 B 00 000.0 00.00 229.9 50.00 0735 0171 009 52.4 000 062 090.0 000 00735 00171 002 10100110 0 2 080 120 030 00 000 091.0 01<CRC><CR>
+```
+
+`QPGSn` reports unit `n` of a parallel setup. `QPGS0` also works on a single inverter, where
+the totals equal the unit's own values.
+
+**Payload: exactly 139 bytes when ready**, 29 space-separated fixed-width fields. Total frame
+143 bytes.
+
+| # | Offset | Format | Field | Unit | Sample |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 0 | `N` | `parallel_unit_exists` | — | `0` |
+| 2 | 2 | 14 digits | `serial_number` | — | `92932210103714` |
+| 3 | 17 | `A` | `work_mode` | — | `B` |
+| 4 | 19 | `NN` | `fault_code` | — | `00` |
+| 5 | 22 | `NNN.N` | `grid_voltage` | V | `000.0` |
+| 6 | 28 | `NN.NN` | `grid_frequency` | Hz | `00.00` |
+| 7 | 34 | `NNN.N` | `ac_output_voltage` | V | `229.9` |
+| 8 | 40 | `NN.NN` | `ac_output_frequency` | Hz | `50.00` |
+| 9 | 46 | `NNNN` | `ac_output_apparent_power` | VA | `0735` |
+| 10 | 51 | `NNNN` | `ac_output_active_power` | W | `0171` |
+| 11 | 56 | `NNN` | `output_load_percent` | % | `009` |
+| 12 | 60 | `NN.N` | `battery_voltage` | V | `52.4` |
+| 13 | 65 | `NNN` | `battery_charging_current` | A | `000` |
+| 14 | 69 | `NNN` | `battery_capacity` | % | `062` |
+| 15 | 73 | `NNN.N` | `pv_input_voltage1` | V | `090.0` |
+| 16 | 79 | `NNN` | `total_charging_current` | A | `000` |
+| 17 | 83 | `NNNNN` | `total_ac_output_apparent_power` | VA | `00735` |
+| 18 | 89 | `NNNNN` | `total_ac_output_active_power` | W | `00171` |
+| 19 | 95 | `NNN` | `total_output_load_percent` | % | `002` |
+| 20 | 99 | 8 bits | inverter status — see below | — | `10100110` |
+| 21 | 108 | `N` | `output_mode` (0 = single unit) | — | `0` |
+| 22 | 110 | `N` | `charger_source_priority` | — | `2` |
+| 23 | 112 | `NNN` | `max_charging_current` | A | `080` |
+| 24 | 116 | `NNN` | `max_charging_current_possible` | A | `120` |
+| 25 | 120 | `NNN` | `max_ac_charging_current` | A | `030` |
+| 26 | 124 | `NN` | `pv_input_current1` | A | `00` |
+| 27 | 127 | `NNN` | `battery_discharge_current` | A | `000` |
+| 28 | 131 | `NNN.N` | `pv_input_voltage2` | V | `091.0` |
+| 29 | 137 | `NN` | `pv_input_current2` | A | `01` |
+
+Field 20 — inverter status, `b7`…`b0` in left-to-right payload order:
+
+| Char idx | Bit | Meaning |
+| --- | --- | --- |
+| 99 | b7 | 1 = solar charger OK |
+| 100 | b6 | 1 = AC charging |
+| 101 | b5 | 1 = solar charging |
+| 102–103 | b4 b3 | battery over / under voltage |
+| 104 | b2 | 1 = grid lost |
+| 105 | b1 | 1 = load on |
+| 106 | b0 | 1 = configuration changed |
+
+**`work_mode` is not the same as `QMOD`.** It reads `P` during normal charging, when `QMOD`
+says `C`. Use `QMOD` for the mode.
+
+**While the inverter boots**, `QPGS0` answers, in this order:
+
+1. `NAK`
+2. 138 or 139 bytes, 29 fields, with serial number `00000000000000`, mode `P` and zeroes
+   everywhere else
+3. the normal payload
+
+A `QPGS0` answer is ready only if the serial number is not all zeroes. In 91 observed boots
+`QPIWS` was never still all zero after `QPGS0` was ready.
