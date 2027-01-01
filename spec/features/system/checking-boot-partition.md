@@ -1,5 +1,7 @@
 ## Checking the boot partition
 
+* all reads need to make sure that they read the disk itself and not a cache
+
 * check the MBR
     * check that these bytes are correct:
         * 0x1C2: 0xEE
