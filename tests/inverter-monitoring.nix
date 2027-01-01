@@ -21,7 +21,8 @@
 # inverter from the other device on the same bus without a human pointing at it.
 #
 # What it deliberately does NOT reproduce: QEMU passes bytes through as fast as the socket
-# allows, so nothing here runs at 2400 baud. Timing assumptions -- the ~460ms QPIGS frame, the
+# allows, so nothing here runs at 2400 baud -- the simulated inverter only takes a token moment
+# over each answer. Timing assumptions -- the ~460ms QPIGS frame, the
 # response deadline -- are the aarch64 hardware's business, not this test's.
 #
 # The measurement path itself is the real deployed one, as in tests/system-metrics.nix: the
@@ -205,19 +206,21 @@ nixpkgs.lib.nixos.runTest {
 
     CLEAR = b"0" * 36
 
-    # Temporary, for the weak-light probes: queries protocol.md does not list, with what the
-    # deployed unit answered on 2026-12-31.
-    UNLISTED = {
-        b"QPIRI": b"230.0 34.7 230.0 50.0 34.7 8000 8000 48.0 48.0 46.0 56.0 56.0 2 030 080 "
-                  b"0 0 2 9 01 0 0 54.0 0 1 480 0 150",
-        b"QPGS0": b"0 92932210103714 B 00 000.0 00.00 229.8 50.00 0574 0121 007 52.4 000 062 "
-                  b"090.0 000 00574 00121 001 10100110 0 2 080 120 030 00 000 091.2 00",
-        b"Q1": b"00001 03424 01 00 00 021 030 025 019 02 00 000 0030 0066 0000 00.00 11 0 060 "
-               b"030 080 030 58.40 000 120 0 0000",
-        b"QET": b"04667500",
-        b"QBEQI": b"0 060 030 080 030 58.40 224 120 0 0000",
-        b"QT": b"20180922041812",
-    }
+    # What the deployed unit answered on 2026-12-31.
+    Q1 = (
+        b"00001 03424 01 00 00 021 030 025 019 02 00 000 0030 0066 0000 00.00 11 0 060 "
+        b"030 080 030 58.40 000 120 0 0000"
+    )
+    # Temporary: only the weak-light probes ask for this one.
+    QPGS0 = (
+        b"0 92932210103714 B 00 000.0 00.00 229.8 50.00 0574 0121 007 52.4 000 062 "
+        b"090.0 000 00574 00121 001 10100110 0 2 080 120 030 00 000 091.2 00"
+    )
+    # How long the unit takes over an answer. Nowhere near what 2400 baud costs, which is up to
+    # two thirds of a second and would leave the probes no time between two cycles here. But not
+    # nothing either: the probes do not pause, so against instant answers they would fit so many
+    # into one log entry that the journal splits it.
+    ANSWER_SECONDS = 0.02
 
     # Everything the simulator will say, and the switches the subtests flip. One dict behind one
     # lock rather than a class: the test needs to change it from the driver thread and read it
@@ -231,10 +234,11 @@ nixpkgs.lib.nixos.runTest {
         # refresh" are indistinguishable while the answers never change.
         "serial": b"92932210103714",
         "nak_qpigs2": False,
+        "nak_qpgs0": False,
         "corrupt_next_qpigs": False,
         # A restart that begins mid-cycle: the first QMOD and QPIGS answer normally, the second
         # ones do not. Which one is "second" is read off the command before it -- the producer's
-        # sequence is QMOD QPIGS QPIGS2 QPIWS QPIGS QMOD, so the second QPIGS is the one straight
+        # sequence is QMOD QPIGS QPIGS2 QPIWS QPIGS QMOD Q1, so the second QPIGS is the one straight
         # after QPIWS and the second QMOD the one straight after a QPIGS.
         "zero_second_qpigs": False,
         "power_on_second_qmod": False,
@@ -284,8 +288,10 @@ nixpkgs.lib.nixos.runTest {
                 return frame(b"NAK") if state["nak_qpigs2"] else frame(state["qpigs2"])
             if command == b"QPIWS":
                 return frame(state["qpiws"])
-            if command in UNLISTED:
-                return frame(UNLISTED[command])
+            if command == b"Q1":
+                return frame(Q1)
+            if command == b"QPGS0":
+                return frame(b"NAK") if state["nak_qpgs0"] else frame(QPGS0)
         return None
 
 
@@ -305,6 +311,7 @@ nixpkgs.lib.nixos.runTest {
                     seen.add(command.decode(errors="replace"))
                 reply = respond(command)
                 if reply:
+                    time.sleep(ANSWER_SECONDS)
                     conn.sendall(reply)
 
 
@@ -495,7 +502,9 @@ nixpkgs.lib.nixos.runTest {
         """
         for row in statuses():
             body = row["body"]
-            for key in ["mode", "battery_voltage_volts", "pv2_voltage_volts", "warnings_raw"]:
+            for key in [
+                "mode", "battery_voltage_volts", "pv2_voltage_volts", "warnings_raw", "charge_stage"
+            ]:
                 assert body[key] is not None, f"published with {key} null: {body}"
 
 
@@ -710,7 +719,6 @@ nixpkgs.lib.nixos.runTest {
         assert body["output_active_power_watts"] == 825, body
         assert body["grid_voltage_volts"] == 0.0, body
         assert body["output_voltage_volts"] == 226.7, body
-        assert body["heat_sink_temperature_celsius"] == 62, body
         assert body["pv1_charging_power_watts"] == 1819, body
         assert body["mode"] == "battery", body
         assert body["mode_code"] == "B", body
@@ -724,6 +732,16 @@ nixpkgs.lib.nixos.runTest {
         assert body["charging_ac"] is False, body
         assert body["switch_on"] is True, body
         assert body["float_charge"] is False, body
+        # And Q1's: the temperatures, the fan and the charge stage. QPIGS' own temperature is only
+        # the highest of these four, so it is not reported.
+        assert "heat_sink_temperature_celsius" not in body, body
+        assert body["scc_temperature_celsius"] == 21, body
+        assert body["inverter_temperature_celsius"] == 30, body
+        assert body["inverter_battery_temperature_celsius"] == 25, body
+        assert body["transformer_temperature_celsius"] == 19, body
+        assert body["fan_speed_percent"] == 30, body
+        assert body["charge_stage_code"] == "11", body
+        assert body["charge_stage"] == "bulk", body
         # A healthy unit: no warning bits, and therefore no flag records at all.
         assert body["warnings_asserted_count"] == 0, body
         assert body["warnings_raw"] == "0" * 36, body
@@ -867,7 +885,7 @@ nixpkgs.lib.nixos.runTest {
         log = journal_since(cursor)
         assert "QMOD#2 is P (power on)" in log, log
         # Every exchange is in the block, with its timing.
-        for name in ["QMOD#1", "QPIGS#1", "QPIGS2", "QPIWS", "QPIGS#2", "QMOD#2"]:
+        for name in ["QMOD#1", "QPIGS#1", "QPIGS2", "QPIWS", "QPIGS#2", "QMOD#2", "Q1"]:
             assert name in log, f"{name} missing from the invalid-cycle log: {log}"
         assert "sent +" in log and "received +" in log, log
         # The first QPIGS answered normally, which is the case asking once could not catch.
@@ -897,8 +915,10 @@ nixpkgs.lib.nixos.runTest {
         wait_for_log(cursor, "weak-light probes started at")
 
         # The cycles are invalid from here on, so what keeps the probing up is the last VALID one.
+        # The probes get a NAK of their own, from the one command the cycles do not send.
         with lock:
             state["nak_qpigs2"] = True
+            state["nak_qpgs0"] = True
         nak_cursor = journal_cursor()
         retry(lambda _: sum(
             any(answer == "NAK" for _, _, _, answer in probes)
@@ -906,6 +926,7 @@ nixpkgs.lib.nixos.runTest {
         ) >= 3)
         with lock:
             state["nak_qpigs2"] = False
+            state["nak_qpgs0"] = False
 
         # The counters moved by the cycles' own NAKs. Read off a record from after them all: only
         # a valid cycle is published, and there is none while QPIGS2 is refused.
@@ -923,32 +944,25 @@ nixpkgs.lib.nixos.runTest {
             f"cycles and {probe_naks} NAKed probes"
         )
 
-        # Rounds of three fixed commands and two of the others, not always the same two or in the
-        # same order, with their answers.
+        # Rounds of the same four commands, not always in the same order, with their answers.
         rounds = [
-            tuple(command for command, _, _, _ in probes[at:at + 5])
+            tuple(command for command, _, _, _ in probes[at:at + 4])
             for _, probes in lines
-            for at in range(0, len(probes) - 4, 5)
+            for at in range(0, len(probes) - 3, 4)
         ]
         assert rounds, f"no gap was long enough for a whole round: {lines}"
-        unlisted = {command.decode(): answer.decode() for command, answer in UNLISTED.items()}
         for commands in rounds:
-            assert len(set(commands)) == 5, commands
-            assert {"QMOD", "QPIGS", "QPIWS"} < set(commands), commands
-            assert set(commands) <= {"QMOD", "QPIGS", "QPIWS", "QPIGS2", *unlisted}, commands
+            assert set(commands) == {"QMOD", "QPIGS", "QPIWS", "QPGS0"}, commands
         assert len(set(rounds)) > 1, f"{len(rounds)} rounds, all of them {rounds[0]}"
-        assert ("QMOD", '"B"') in {(command, answer) for command, _, _, answer in answers}
-        asked = {command for command, _, _, _ in answers} & set(unlisted)
-        assert len(asked) > 2, f"only {asked} in {len(rounds)} rounds"
-        for command, _, _, answer in answers:
-            if command in unlisted:
-                assert answer == f'"{unlisted[command]}"', (command, answer)
+        answered = {(command, answer) for command, _, _, answer in answers}
+        assert ("QMOD", '"B"') in answered, answered
+        assert ("QPGS0", f'"{QPGS0.decode()}"') in answered, answered
 
-        # 50 ms between commands, none in the last 3 seconds before a cycle, and one entry for
-        # the whole gap. A gap is under two seconds here, so two in one would start that close.
+        # One command at a time, none in the last 3 seconds before a cycle, and one entry for the
+        # whole gap. A gap is under two seconds here, so two in one would start that close.
         for _, probes in lines:
             times = [(sent, answered) for _, sent, answered, _ in probes]
-            assert all(after[0] - before[1] >= 49 for before, after in zip(times, times[1:])), times
+            assert all(after[0] >= before[1] for before, after in zip(times, times[1:])), times
             assert times[-1][0] < (INTERVAL - 3) * 1000, times
         starts = [started for started, _ in lines]
         assert all(after - before > INTERVAL / 2 for before, after in zip(starts, starts[1:])), starts

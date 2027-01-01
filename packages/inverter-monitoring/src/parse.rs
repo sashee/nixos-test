@@ -83,7 +83,7 @@ pub struct Qpigs {
     pub battery_voltage: f64,
     pub battery_charging_current: i64,
     pub battery_capacity: i64,
-    pub heat_sink_temperature: i64,
+    // Field 12, the heat sink temperature, is not carried: it is only the highest of `Q1`'s four.
     pub pv1_current: f64,
     pub pv1_voltage: f64,
     pub battery_voltage_from_scc1: f64,
@@ -112,18 +112,11 @@ pub const QPIGS_LEN: usize = 106;
 
 pub fn parse_qpigs(payload: &[u8]) -> Result<Qpigs, String> {
     expect_len("QPIGS", payload, QPIGS_LEN)?;
-    // Separators checked as well as offsets. A width change shifts both, but only the separator
-    // check catches the case where the shifted field still happens to look like a number.
-    for offset in [5, 10, 16, 21, 26, 31, 35, 39, 45, 49, 53, 58, 63, 69, 75, 81, 90, 93, 96, 102]
-    {
-        if payload[offset] != b' ' {
-            return Err(format!(
-                "QPIGS separator at offset {offset} is {:?}, not a space -- field widths have \
-                 changed",
-                payload[offset] as char
-            ));
-        }
-    }
+    expect_spaces(
+        "QPIGS",
+        payload,
+        &[5, 10, 16, 21, 26, 31, 35, 39, 45, 49, 53, 58, 63, 69, 75, 81, 90, 93, 96, 102],
+    )?;
 
     Ok(Qpigs {
         grid_voltage: decimal(payload, 0, 5)?,
@@ -137,7 +130,6 @@ pub fn parse_qpigs(payload: &[u8]) -> Result<Qpigs, String> {
         battery_voltage: decimal(payload, 40, 5)?,
         battery_charging_current: integer(payload, 46, 3)?,
         battery_capacity: integer(payload, 50, 3)?,
-        heat_sink_temperature: integer(payload, 54, 4)?,
         pv1_current: decimal(payload, 59, 4)?,
         pv1_voltage: decimal(payload, 64, 5)?,
         battery_voltage_from_scc1: decimal(payload, 70, 5)?,
@@ -187,14 +179,7 @@ pub fn parse_qpigs2(payload: &[u8]) -> Result<Qpigs2, String> {
     // Offset 16 included: the device sends a trailing space the PDF does not document, it is
     // covered by the CRC, and a reader that treated the payload as 16 bytes would be rejecting
     // good frames.
-    for offset in [4, 10, 16] {
-        if payload[offset] != b' ' {
-            return Err(format!(
-                "QPIGS2 separator at offset {offset} is {:?}, not a space",
-                payload[offset] as char
-            ));
-        }
-    }
+    expect_spaces("QPIGS2", payload, &[4, 10, 16])?;
     Ok(Qpigs2 {
         pv2_current: decimal(payload, 0, 4)?,
         pv2_voltage: decimal(payload, 5, 5)?,
@@ -284,6 +269,89 @@ pub fn parse_qpiws(payload: &[u8]) -> Result<Qpiws, String> {
     })
 }
 
+/// Charge stage, `Q1` field 17.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChargeStage {
+    NotCharging,
+    Bulk,
+    Absorb,
+    Float,
+}
+
+impl ChargeStage {
+    pub fn from_code(code: &str) -> Option<ChargeStage> {
+        Some(match code {
+            "10" => ChargeStage::NotCharging,
+            "11" => ChargeStage::Bulk,
+            "12" => ChargeStage::Absorb,
+            "13" => ChargeStage::Float,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ChargeStage::NotCharging => "not_charging",
+            ChargeStage::Bulk => "bulk",
+            ChargeStage::Absorb => "absorb",
+            ChargeStage::Float => "float",
+        }
+    }
+}
+
+/// `Q1`, charger internals. 27 fields in exactly 109 bytes, of which these are the ones reported.
+///
+/// Voltronic does not document this query, so the rest stay unread: protocol.md lists them, but
+/// they either repeat another command or have never been seen to change.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Q1 {
+    pub scc_temperature: i64,
+    pub inverter_temperature: i64,
+    /// Called just "battery" in the source of the field names, but it follows the inverter: it is
+    /// probably a sensor inside it, and not one on the battery.
+    pub inverter_battery_temperature: i64,
+    pub transformer_temperature: i64,
+    pub fan_speed_percent: i64,
+    /// Kept beside the stage, like `QMOD`'s letter: a code without a name is still a reading.
+    pub charge_stage_code: String,
+    pub charge_stage: Option<ChargeStage>,
+}
+
+pub const Q1_LEN: usize = 109;
+
+/// What the unit sends for the charge stage before `Q1` has anything in it.
+const CHARGE_STAGE_NOT_READY: &str = "00";
+
+/// Refuses the two frames the unit sends while it restarts, which carry a valid CRC and no data:
+/// one is 47 bytes of zeroes as text, the other has the full length but every byte in it is 0x00.
+pub fn parse_q1(payload: &[u8]) -> Result<Q1, String> {
+    expect_len("Q1", payload, Q1_LEN)?;
+    expect_spaces(
+        "Q1",
+        payload,
+        &[
+            5, 11, 14, 17, 20, 24, 28, 32, 36, 39, 42, 46, 51, 56, 61, 67, 70, 72, 76, 80, 84, 88,
+            94, 98, 102, 104,
+        ],
+    )?;
+    // Checked for being digits, and then kept as the text it is.
+    integer(payload, 68, 2)?;
+    let charge_stage_code = field(payload, 68, 2)?;
+    if charge_stage_code == CHARGE_STAGE_NOT_READY {
+        return Err(format!("Q1 is not ready: its charge stage is {charge_stage_code}"));
+    }
+
+    Ok(Q1 {
+        scc_temperature: integer(payload, 21, 3)?,
+        inverter_temperature: integer(payload, 25, 3)?,
+        inverter_battery_temperature: integer(payload, 29, 3)?,
+        transformer_temperature: integer(payload, 33, 3)?,
+        fan_speed_percent: integer(payload, 47, 4)?,
+        charge_stage_code: charge_stage_code.to_owned(),
+        charge_stage: ChargeStage::from_code(charge_stage_code),
+    })
+}
+
 /// An identity payload: printable ASCII, kept verbatim.
 ///
 /// `QVFW`'s `00072.04` is a version string and not a number -- the PDF says its digits are hex,
@@ -308,6 +376,20 @@ fn expect_len(command: &str, payload: &[u8], want: usize) -> Result<(), String> 
         ));
     }
     Ok(())
+}
+
+/// Separators are checked as well as offsets. A width change shifts both, but only this check
+/// catches the case where the shifted field still happens to look like a number. For after
+/// [`expect_len`]: the offsets have to be inside the payload.
+fn expect_spaces(command: &str, payload: &[u8], offsets: &[usize]) -> Result<(), String> {
+    match offsets.iter().find(|&&offset| payload[offset] != b' ') {
+        None => Ok(()),
+        Some(&offset) => Err(format!(
+            "{command} separator at offset {offset} is {:?}, not a space -- field widths have \
+             changed",
+            payload[offset] as char
+        )),
+    }
 }
 
 fn field<'a>(payload: &'a [u8], offset: usize, width: usize) -> Result<&'a str, String> {
@@ -376,7 +458,6 @@ mod tests {
         assert_eq!(reading.battery_voltage, 54.20);
         assert_eq!(reading.battery_charging_current, 41);
         assert_eq!(reading.battery_capacity, 80);
-        assert_eq!(reading.heat_sink_temperature, 62);
         assert_eq!(reading.pv1_current, 9.2);
         assert_eq!(reading.pv1_voltage, 196.4);
         assert_eq!(reading.battery_voltage_from_scc1, 0.0);
@@ -504,6 +585,65 @@ mod tests {
     fn qpiws_rejects_anything_that_is_not_a_bit() {
         assert!(parse_qpiws(b"00000200000000000000000000000000000").is_err());
         assert!(parse_qpiws(b"0000").is_err());
+    }
+
+    /// The capture from protocol.md.
+    const Q1_SAMPLE: &[u8] = b"00001 03399 01 00 00 034 023 024 027 02 00 000 0098 1553 0000 00.00 11 0 060 030 080 030 58.40 000 120 0 0000";
+
+    fn q1_in_stage(code: &[u8; 2]) -> Vec<u8> {
+        [&Q1_SAMPLE[..68], code, &Q1_SAMPLE[70..]].concat()
+    }
+
+    #[test]
+    fn parses_the_reported_fields_of_the_documented_q1_sample() {
+        assert_eq!(
+            parse_q1(Q1_SAMPLE).unwrap(),
+            Q1 {
+                scc_temperature: 34,
+                inverter_temperature: 23,
+                inverter_battery_temperature: 24,
+                transformer_temperature: 27,
+                fan_speed_percent: 98,
+                charge_stage_code: "11".to_owned(),
+                charge_stage: Some(ChargeStage::Bulk),
+            }
+        );
+    }
+
+    #[test]
+    fn names_every_documented_charge_stage_and_keeps_an_unknown_code() {
+        let expected = [
+            (b"10", Some("not_charging")),
+            (b"11", Some("bulk")),
+            (b"12", Some("absorb")),
+            (b"13", Some("float")),
+            (b"14", None),
+        ];
+        for (code, name) in expected {
+            let reading = parse_q1(&q1_in_stage(code)).unwrap();
+            assert_eq!(reading.charge_stage_code.as_bytes(), code);
+            assert_eq!(reading.charge_stage.map(ChargeStage::name), name);
+        }
+    }
+
+    /// The two answers captured from the deployed unit during a restart, in the order it sends
+    /// them, and then the rule protocol.md adds to them.
+    #[test]
+    fn a_q1_that_is_not_ready_is_rejected() {
+        assert!(parse_q1(b"00 00 00 000 000 000 000 00 00 000 0000 0000 00").is_err());
+        assert!(parse_q1(&[0; Q1_LEN]).is_err());
+        assert!(parse_q1(&q1_in_stage(b"00")).unwrap_err().contains("not ready"));
+    }
+
+    #[test]
+    fn a_q1_with_moved_or_odd_fields_is_rejected() {
+        // Same length, but everything after the first field is one place later.
+        let mut shifted = Q1_SAMPLE.to_vec();
+        shifted.insert(0, b'0');
+        shifted.pop();
+        assert_eq!(shifted.len(), Q1_LEN);
+        assert!(parse_q1(&shifted).is_err());
+        assert!(parse_q1(&q1_in_stage(b"1x")).is_err());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use crate::crc::frame_crc;
 
-/// The commands this producer sends: the nine of protocol.md, and a temporary exception.
+/// The commands this producer sends: the eleven of protocol.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Command {
     Qid,
@@ -14,9 +14,9 @@ pub enum Command {
     Qpigs,
     Qpigs2,
     Qpiws,
-    /// **Temporary**, for [`crate::weak_light`] alone: a query protocol.md does not list, by its
-    /// text. Goes away with that module.
-    Unlisted(&'static str),
+    Q1,
+    /// **Temporary**: only [`crate::weak_light`] asks it. Goes away with that module.
+    Qpgs0,
 }
 
 /// The five identity commands, read once on connect and re-read on the static refresh.
@@ -25,18 +25,20 @@ pub const STATIC_COMMANDS: [Command; 5] =
 
 /// One poll cycle, in wire order.
 ///
-/// `QMOD` and `QPIGS` are asked twice, bracketing the rest. The deployed unit restarts itself
-/// at dusk and dawn when PV is too weak to hold it up, and its answers go bad partway through a
-/// cycle: `QPIGS` comes back all zeroes, `QPIGS2` NAKs, `QPIWS` clears every bit, and `QMOD` only
-/// says `P` some time later. A second read after the others is what catches a restart that
-/// began after the first one.
-pub const POLL_SEQUENCE: [Command; 6] = [
+/// `QMOD` and `QPIGS` are asked twice, bracketing the ones in between. The deployed unit restarts
+/// itself at dusk and dawn when PV is too weak to hold it up, and its answers go bad partway
+/// through a cycle: `QPIGS` comes back all zeroes, `QPIGS2` NAKs, `QPIWS` clears every bit, and
+/// `QMOD` only says `P` some time later. A second read after the others is what catches a restart
+/// that began after the first one. `Q1` comes after all that because it is there for its readings,
+/// not to check the others; while the unit restarts it does not parse either.
+pub const POLL_SEQUENCE: [Command; 7] = [
     Command::Qmod,
     Command::Qpigs,
     Command::Qpigs2,
     Command::Qpiws,
     Command::Qpigs,
     Command::Qmod,
+    Command::Q1,
 ];
 
 impl Command {
@@ -51,13 +53,14 @@ impl Command {
             Command::Qpigs => "QPIGS",
             Command::Qpigs2 => "QPIGS2",
             Command::Qpiws => "QPIWS",
-            Command::Unlisted(text) => text,
+            Command::Q1 => "Q1",
+            Command::Qpgs0 => "QPGS0",
         }
     }
 
     /// `<ASCII command><CRC hi><CRC lo><CR>`.
     ///
-    /// Derived rather than table-driven. protocol.md precomputes the same nine frames and
+    /// Derived rather than table-driven. protocol.md precomputes the same frames and
     /// `crc::tests` checks this against that table, so the constant and the derivation cannot
     /// disagree without a test failing.
     pub fn request(self) -> Vec<u8> {
@@ -203,7 +206,7 @@ mod tests {
 
     #[test]
     fn round_trips_every_payload_length_the_protocol_uses() {
-        for length in [1usize, 3, 9, 14, 17, 36, 106] {
+        for length in [1usize, 3, 9, 14, 17, 36, 106, 109, 139] {
             let payload = vec![b'7'; length];
             let frame = build_response(&payload);
             assert_eq!(frame.len(), length + 4, "frame length for payload of {length}");
