@@ -238,9 +238,14 @@ in
       description = ''
         Deadline for one response frame.
 
-        Cannot be small: at 2400 baud a byte is 4.17ms, so the 110-byte `QPIGS` frame is ~460ms
+        Cannot be small: at 2400 baud a byte is 4.17ms, so the 143-byte `QPGS0` frame is ~600ms
         of wire time before the device has even finished speaking. A timeout picked by
         intuition fires mid-frame and makes a healthy unit look mute.
+
+        Nor should it be shortened to just above that. The unit is silent for about 2 seconds
+        when it restarts, and then still answers what it was sent in the last 1.5 of them. An
+        answer that misses its deadline can be taken for the answer to the next command, and from
+        there on every answer is one behind.
       '';
     };
 

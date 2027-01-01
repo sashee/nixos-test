@@ -381,7 +381,8 @@ nixpkgs.lib.nixos.runTest {
 
     # ------------------------------------------------------------------------------------
     # The inverter, in Python. Only as much of it as makes the port a credible second device: the
-    # inverter producer's own test covers its protocol.
+    # inverter producer's own test covers its protocol. But all of what the producer asks for: one
+    # command without an answer and it publishes nothing.
 
     def crc16(data):
         crc = 0
@@ -415,6 +416,14 @@ nixpkgs.lib.nixos.runTest {
         ),
         b"QPIGS2": b"05.4 212.5 01156 ",
         b"QPIWS": b"0" * 36,
+        b"Q1": (
+            b"00001 03424 01 00 00 021 030 025 019 02 00 000 0030 0066 0000 00.00 11 0 060 "
+            b"030 080 030 58.40 000 120 0 0000"
+        ),
+        b"QPGS0": (
+            b"0 92932210103714 B 00 000.0 00.00 229.8 50.00 0574 0121 007 52.4 000 062 "
+            b"090.0 000 00574 00121 001 10100110 0 2 080 120 030 00 000 091.2 00"
+        ),
     }
 
 

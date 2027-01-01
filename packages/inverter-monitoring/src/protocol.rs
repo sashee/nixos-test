@@ -15,29 +15,41 @@ pub enum Command {
     Qpigs2,
     Qpiws,
     Q1,
-    /// **Temporary**: only [`crate::weak_light`] asks it. Goes away with that module.
     Qpgs0,
 }
 
-/// The five identity commands, read once on connect and re-read on the static refresh.
-pub const STATIC_COMMANDS: [Command; 5] =
-    [Command::Qid, Command::Qvfw, Command::Qvfw3, Command::Qmn, Command::Qgmn];
-
-/// One poll cycle, in wire order.
+/// The static data, in wire order: `QPGS0` and the five identity commands. Read on connect and
+/// again on the static refresh.
 ///
-/// `QMOD` and `QPIGS` are asked twice, bracketing the ones in between. The deployed unit restarts
-/// itself at dusk and dawn when PV is too weak to hold it up, and its answers go bad partway
-/// through a cycle: `QPIGS` comes back all zeroes, `QPIGS2` NAKs, `QPIWS` clears every bit, and
-/// `QMOD` only says `P` some time later. A second read after the others is what catches a restart
-/// that began after the first one. `Q1` comes after all that because it is there for its readings,
-/// not to check the others; while the unit restarts it does not parse either.
-pub const POLL_SEQUENCE: [Command; 7] = [
+/// `QPGS0` is first for the same reason as in [`POLL_SEQUENCE`].
+pub const STATIC_COMMANDS: [Command; 6] = [
+    Command::Qpgs0,
+    Command::Qid,
+    Command::Qvfw,
+    Command::Qvfw3,
+    Command::Qmn,
+    Command::Qgmn,
+];
+
+/// One measurement, in wire order.
+///
+/// The deployed unit restarts itself at dusk and dawn, when PV is too weak to hold it up, and
+/// while it boots it answers with zeroes and defaults that carry a valid CRC. `QPIWS` is the
+/// dangerous one: all zeroes is also what it says when nothing is wrong.
+///
+/// `QPGS0` is what tells. The serial number in it is the last thing seen to come back, so once it
+/// is there, whatever is asked next is real. That only works in this order. `QPIWS` fills in a
+/// little under a second before it, so asked the other way round the two could land on either side
+/// of that moment, and an empty `QPIWS` would pass.
+///
+/// What it cannot see is a restart that begins after it. That one leaves the command on the wire
+/// unanswered, which is why the commands are sent without a pause: there always is one.
+pub const POLL_SEQUENCE: [Command; 6] = [
+    Command::Qpgs0,
     Command::Qmod,
     Command::Qpigs,
     Command::Qpigs2,
     Command::Qpiws,
-    Command::Qpigs,
-    Command::Qmod,
     Command::Q1,
 ];
 
