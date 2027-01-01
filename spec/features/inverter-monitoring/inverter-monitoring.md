@@ -94,7 +94,7 @@
         battery_voltage_offset_fans_on_volts
     * pv1_current_amps, pv1_voltage_volts, pv1_charging_power_watts
     * pv2_current_amps, pv2_voltage_volts, pv2_charging_power_watts
-    * bus_voltage_volts, heat_sink_temperature_celsius, eeprom_version
+    * bus_voltage_volts, eeprom_version
     * load_on, charging, charging_scc, charging_ac, float_charge, switch_on,
         configuration_changed, scc_firmware_updated, add_sbu_priority_version,
         battery_voltage_to_steady_while_charging
