@@ -657,6 +657,12 @@
         fat = rpiBootFatFor buildSystem;
       };
       rpiImageLayoutFor = buildSystem: (rpiTestCardFor buildSystem).layoutCheck;
+      # The same with stand-ins for the FAT files, for the nodes that need a card but not what is
+      # on it (tests/rpi-boot-card.nix). Needs no U-Boot, so it builds on any machine.
+      rpiBootCardFor = buildSystem: import ./tests/rpi-boot-card.nix {
+        pkgs = nixpkgs.legacyPackages.${buildSystem};
+        fat = rpiBootFatFor buildSystem;
+      };
       rpiBootFatFor = buildSystem: import ./packages/rpi-boot-fat {
         buildPkgs = nixpkgs-rpi-boot.legacyPackages.${buildSystem};
         aarch64Pkgs = nixpkgs-rpi-boot.legacyPackages.aarch64-linux;
@@ -714,7 +720,7 @@
       rpiDeployedBootModule = { ... }: {
         imports = [
           rpiSystemModule
-          (import ./tests/rpi-deployed-boot-node.nix { inherit ((rpiBootFatFor "aarch64-linux")) envImage; })
+          (import ./tests/rpi-deployed-boot-node.nix { card = rpiBootCardFor "aarch64-linux"; })
         ];
       };
       # The deployed rpi config as a connectivity-test node: only what cannot work in a VM
@@ -1329,7 +1335,7 @@
       rpi5X86DeployedBootModule = { ... }: {
         imports = [
           rpi5X86SystemModule
-          (import ./tests/rpi-deployed-boot-node.nix { inherit ((rpiBootFatFor system)) envImage; })
+          (import ./tests/rpi-deployed-boot-node.nix { card = rpiBootCardFor system; })
         ];
       };
       # One binding for both roles the aarch64 side splits into rpiQuiescedSystemModule
@@ -1404,12 +1410,19 @@
         # Arch-independent logic (scripts, units, the env format), so this run decides it.
         rpi5-x86-boot-trial = rpi5X86Test ./tests/rpi-boot-trial.nix {
           machineModule = rpi5X86QuiescedModule;
-          inherit ((rpiBootFatFor system)) envImage;
+          card = rpiBootCardFor system;
         };
         # The boot_trial producer through the real collector and receiver, on the deployed boot
         # setup. Python and the env format are arch-independent, so this run decides it.
         rpi5-x86-boot-trial-metrics = rpi5X86Test ./tests/boot-trial-metrics.nix {
           machineModule = rpi5X86DeployedBootModule;
+        };
+        # The boot partition check on a card that is damaged while the host runs: the page cache,
+        # the healthcheck, the measurement and the kernel's `gpt` fallback. The check itself is
+        # boot-partition-damage's (the eval set); rpi-btrfs-boot is the Pi kernel's turn.
+        rpi5-x86-boot-partition-check = rpi5X86Test ./tests/boot-partition-check.nix {
+          machineModule = rpi5X86SystemModule;
+          card = rpiBootCardFor system;
         };
         rpi5-x86-doh = rpi5X86Test ./tests/doh.nix {
           machineModule = rpi5X86SystemModule;
@@ -2067,7 +2080,18 @@
         rpi-fat-hashes = (rpiBootFatFor system).checks.rpi-fat-hashes;
         # The deployed boot-state timers, bless checks and boot hardware, which every VM test
         # has to replace.
-        rpi-boot-deployed = import ./tests/rpi-boot-deployed.nix { inherit pkgs; host = rpi5Base; };
+        rpi-boot-deployed = import ./tests/rpi-boot-deployed.nix {
+          inherit pkgs;
+          host = rpi5Base;
+          fat = rpiBootFatFor system;
+        };
+        # The boot partition check against a card image damaged in every way the spec names. Here
+        # and not with the VM tests because it needs no VM: the check takes image files.
+        boot-partition-damage = import ./tests/boot-partition-damage.nix {
+          inherit pkgs;
+          card = rpiBootCardFor system;
+          inherit (rpi5Base.config.common.bootPartitionCheck) completeFileList;
+        };
       };
     in
     {

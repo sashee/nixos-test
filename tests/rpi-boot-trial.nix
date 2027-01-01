@@ -3,7 +3,7 @@
 #
 # Three generations of the same host config -- A (what the card was imaged with), B (a good
 # update) and C (an update that never becomes healthy) -- are three nodes sharing ONE root
-# disk and ONE raw U-Boot environment disk (both in the driver's shared dir). "Booting a
+# disk and ONE raw card with the U-Boot environment (both in the driver's shared dir). "Booting a
 # generation" is starting that node: its kernel, initrd and init are exactly that
 # generation's, as U-Boot's sysboot would load them. Between boots the driver plays U-Boot:
 # it reads and writes the environment with the real fw_printenv/fw_setenv against the same
@@ -18,7 +18,7 @@
 # What it does not cover: U-Boot itself (tests/rpi-uboot-raspi4b.nix runs the real binary),
 # the btrfs/extlinux path U-Boot reads, and the bcm2835 watchdog (an i6300esb stands in, so
 # "PID 1 holds /dev/watchdog0" is real but the hand-over from a running boot watchdog is not).
-{ nixpkgs, pkgs, stateVersion, machineModule, envImage, globalTimeout ? 3600 }:
+{ nixpkgs, pkgs, stateVersion, machineModule, card, globalTimeout ? 3600 }:
 let
   system = pkgs.stdenv.hostPlatform.system;
   # The flake the update process builds in the last subtest: its "toplevel" is just enough of
@@ -49,7 +49,7 @@ let
 
     common.rpiBootloader = {
       enable = true;
-      envDevice = "/dev/disk/by-id/virtio-ubootenv";
+      envDevice = "/dev/disk/by-id/virtio-card";
       # Test-speed timers; the logic is the deployed one.
       blessInterval = "20s";
       trialDeadline = "150s";
@@ -59,6 +59,8 @@ let
       # plays "the tunnel answers". The clock and watchdog checks are the deployed ones.
       blessChecks.iroh-tunnel = "test -e /run/test-trial-healthy";
     };
+
+    common.bootPartitionCheck.files = lib.mkForce card.files;
 
     # The deployed clock check asks chrony. The deployed time chain (NTS over DoH,
     # modules/time-sync.nix) is off on test nodes, so: plain chrony, pointed at the island.
@@ -86,8 +88,8 @@ let
     virtualisation.diskImage = "$SHARED_DIR/root.qcow2";
     virtualisation.qemu.options = [
       "-device i6300esb"
-      "-drive file=$SHARED_DIR/uboot-env.img,format=raw,if=none,id=ubootenv"
-      "-device virtio-blk-pci,drive=ubootenv,serial=ubootenv"
+      "-drive file=$SHARED_DIR/card.img,format=raw,if=none,id=card"
+      "-device virtio-blk-pci,drive=card,serial=card"
     ];
   };
 in
@@ -146,14 +148,11 @@ nixpkgs.lib.nixos.runTest {
     install_step = "${nodes.trial.common.rpiBootloader.installStep}/bin/rpi-boot-install"
     LOCK = "/run/boot-state.lock"
 
-    env_img = machine.shared_dir / "uboot-env.img"
+    env_img = machine.shared_dir / "card.img"
     fw_cfg = machine.shared_dir / "fw_env.config"
-    # The first 32 MiB of the card as the image builder lays them down: the env copies at
-    # 8 MiB and 24 MiB.
-    subprocess.run(["truncate", "-s", "32M", str(env_img)], check=True)
-    for off in (8, 24):
-        subprocess.run(["dd", "if=${envImage}", f"of={env_img}", "bs=1M", f"seek={off}",
-                        "conv=notrunc", "status=none"], check=True)
+    # The card as the image builder lays it down: the env copies at 8 MiB and 24 MiB, and the FAT
+    # partition the reboot rule checks.
+    subprocess.run(["cp", "--sparse=always", "--no-preserve=mode", "${card.image}", str(env_img)], check=True)
     fw_cfg.write_text(f"{env_img} 0x800000 0x4000\n{env_img} 0x1800000 0x4000\n")
 
     def host_env(name):
@@ -243,27 +242,30 @@ nixpkgs.lib.nixos.runTest {
         machine.succeed(f"grep -q '^  APPEND init={B}/init ' {B}/extlinux.conf")
 
     with subtest("an unreadable environment blocks installing and updating"):
-        backup = env_img.read_bytes()
-        env_img.write_bytes(b"\0" * len(backup))
-        machine.succeed("blockdev --flushbufs /dev/disk/by-id/virtio-ubootenv")
+        with open(env_img, "r+b") as f:
+            backup = f.read(32 * 1024 * 1024)
+            f.seek(0)
+            f.write(bytes(len(backup)))
+        machine.succeed("blockdev --flushbufs /dev/disk/by-id/virtio-card")
         status, out = machine.execute(f"{B}/bin/switch-to-configuration boot 2>&1")
         assert status != 0 and "U-Boot environment unreadable" in out, (status, out)
         status, out = machine.execute(f"{gate} 2>&1")
         assert status != 0 and "unreadable; skipping the update" in out, (status, out)
         assert links(machine) == (A, A)
-        env_img.write_bytes(backup)
-        machine.succeed("blockdev --flushbufs /dev/disk/by-id/virtio-ubootenv")
+        with open(env_img, "r+b") as f:
+            f.write(backup)
+        machine.succeed("blockdev --flushbufs /dev/disk/by-id/virtio-card")
         assert guest_env(machine) == (0, 0)
 
     with subtest("a failed environment write blocks installing"):
         # Reads still work and writes fail: the validation passes, fw_setenv itself fails.
-        machine.succeed("blockdev --setro /dev/disk/by-id/virtio-ubootenv")
+        machine.succeed("blockdev --setro /dev/disk/by-id/virtio-card")
         assert guest_env(machine) == (0, 0)
         status, out = machine.execute(f"{B}/bin/switch-to-configuration boot 2>&1")
         assert status != 0, (status, out)
         assert "U-Boot environment unreadable" not in out, f"failed at the read, not the write: {out}"
         assert links(machine) == (A, A), links(machine)
-        machine.succeed("blockdev --setrw /dev/disk/by-id/virtio-ubootenv")
+        machine.succeed("blockdev --setrw /dev/disk/by-id/virtio-card")
         assert guest_env(machine) == (0, 0)
 
     with subtest("manual deploy of B arms U-Boot and makes B the next trial"):

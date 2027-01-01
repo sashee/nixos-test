@@ -11,6 +11,10 @@
 # config (tests/rpi-boot-deployed.nix holds those to the spec) and only the device is replaced.
 # The kernel and initrd are loaded by QEMU rather than U-Boot (tests/rpi-uboot-raspi4b covers
 # that hop), and the nix store is the test's own, mounted over the card's /nix/store.
+#
+# The card's other partition is here with the real files on it, so this is also where the boot
+# partition check runs with the deployed hashes, next to a root filesystem on the same disk, and
+# where the system boots from a card whose primary partition table is gone.
 { nixpkgs, pkgs, machineModule, bootHardwareModules, stateVersion, card, rootFileSystem, globalTimeout ? 1800 }:
 
 nixpkgs.lib.nixos.runTest {
@@ -106,5 +110,35 @@ nixpkgs.lib.nixos.runTest {
         assert all(line.endswith(" root:root") for line in owners.strip().splitlines()), owners
         assert machine.succeed("rpi-boot-env -n bootcount").strip() == "0"
         assert machine.succeed("rpi-boot-env -n upgrade_available").strip() == "0"
+
+    with subtest("the boot partition check accepts the card, and sees damage done under the running system"):
+        machine.succeed("boot-partition-check")
+
+        def signature(data):
+            """The MBR's last two bytes, changed on the card itself: the guest's cache keeps the old."""
+            with open(card, "r+b") as f:
+                f.seek(0x1FE)
+                f.write(data)
+
+        def cached_signature():
+            return machine.succeed("dd if=/dev/disk/by-id/virtio-card bs=512 count=1 status=none"
+                                   " | tail -c 2 | od -An -tx1").split()
+
+        assert cached_signature() == ["55", "aa"]
+        signature(b"\0\0")
+        assert cached_signature() == ["55", "aa"], "the card's first sector is not cached"
+        status, out = machine.execute("boot-partition-check")
+        assert (status, out.strip()) == (1, "MBR: the signature is missing"), (status, out)
+        signature(b"\x55\xaa")
+        machine.succeed("boot-partition-check")
+
+    with subtest("the system boots from the backup GPT when the MBR and the primary GPT are gone"):
+        machine.shutdown()
+        with open(card, "r+b") as f:
+            f.write(bytes(34 * 512))
+        machine.start()
+        machine.wait_for_unit("multi-user.target")
+        status, out = machine.execute("boot-partition-check")
+        assert status == 1 and "GPT: the primary header does not match its checksum" in out, (status, out)
   '';
 }

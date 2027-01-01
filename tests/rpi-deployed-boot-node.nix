@@ -8,21 +8,16 @@
 # tests/nix-gc-upgrade-exclusion.nix).
 #
 # What it adds is what the card would give the system, nothing of the test's own:
-#   - the U-Boot environment as the image lays it down: a disk with the env copies at 8 and
-#     24 MiB, disarmed. snapshot=on, so the read-only store file backs it and writes last
-#     until QEMU exits (env persistence across boots is tests/rpi-boot-trial.nix's);
+#   - the card: the U-Boot environment, disarmed, and the FAT partition the reboot rule checks
+#     (tests/rpi-boot-card.nix). snapshot=on, so the read-only store file backs it and writes
+#     last until QEMU exits (env persistence across boots is tests/rpi-boot-trial.nix's);
 #   - the image's /boot: both links at the booted generation;
 #   - a stand-in /etc/nixos flake whose toplevel is just enough of a system for the install
 #     step (init and extlinux.conf), so the update runs end to end without building a NixOS.
 #     A test that brings its own flake overwrites it.
-{ envImage }:
+{ card }:
 { config, lib, pkgs, ... }:
 let
-  envDisk = pkgs.runCommand "uboot-env-disk" { } ''
-    truncate -s 32M $out
-    dd if=${envImage} of=$out bs=1M seek=8 conv=notrunc status=none
-    dd if=${envImage} of=$out bs=1M seek=24 conv=notrunc status=none
-  '';
   flakeAttr = lib.last (lib.splitString "#" config.common.autoUpgrade.flake);
   standInFlake = pkgs.writeText "flake.nix" ''
     {
@@ -41,12 +36,13 @@ in
 {
   common.rpiBootloader = {
     enable = true;
-    envDevice = "/dev/disk/by-id/virtio-ubootenv";
+    envDevice = "/dev/disk/by-id/virtio-card";
   };
+  common.bootPartitionCheck.files = lib.mkForce card.files;
 
   virtualisation.qemu.options = [
-    "-drive file=${envDisk},format=raw,if=none,id=ubootenv,snapshot=on"
-    "-device virtio-blk-pci,drive=ubootenv,serial=ubootenv"
+    "-drive file=${card.image},format=raw,if=none,id=card,snapshot=on"
+    "-device virtio-blk-pci,drive=card,serial=card"
   ];
 
   systemd.services.rpi-test-card-state = {
