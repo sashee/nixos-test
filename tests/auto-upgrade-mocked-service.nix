@@ -106,8 +106,8 @@ nixpkgs.lib.nixos.runTest {
     def calls():
         return int(machine.succeed("wc -l < /run/auto-upgrade-calls.log").strip())
 
-    def trigger_daily_upgrade(day):
-        """Cross exactly one daily occurrence; return how many mocked calls that run logged.
+    def trigger_daily_upgrade():
+        """Cross the next daily occurrence; return how many mocked calls that run logged.
 
         Readiness comes from systemd's record of the timer firing and of the service
         invocation ending -- NOT from Result/ActiveState, which already read
@@ -123,10 +123,17 @@ nixpkgs.lib.nixos.runTest {
         before_finish = prop("nixos-upgrade.service", "InactiveEnterTimestampMonotonic")
         before_calls = calls()
 
-        # The 00:01 jump may land inside the 2h randomized delay window; 02:05 is past the
-        # whole window. Together they cross this day's occurrence exactly once.
-        machine.succeed(f"date -s '{day} 00:01:00'")
-        machine.succeed(f"date -s '{day} 02:05:00'")
+        # The next LOCAL midnight by the guest's own clock, never a fixed date: the clock has to
+        # move forward, and a fixed date is eventually in the past (the guest boots up to 34h
+        # ahead of real time, lib/test-rtc-base.nix). A backward jump past a never-fired timer's
+        # start makes systemd rebase it on the new time, so it waits for the day after.
+        midnight = int(machine.succeed("date -d 'tomorrow 00:00' +%s").strip())
+
+        # The jump to 1 minute past may land inside the 2h randomized delay window; 2h05m is
+        # past the whole window. Together they cross this day's occurrence exactly once. Epoch
+        # seconds, since a wall-clock 02:05 does not exist on the day DST starts.
+        machine.succeed(f"date -s @{midnight + 60}")
+        machine.succeed(f"date -s @{midnight + 2 * 3600 + 5 * 60}")
 
         wait_until_changed("nixos-upgrade.timer", "LastTriggerUSecMonotonic", before_trigger)
         wait_until_changed("nixos-upgrade.service", "InactiveEnterTimestampMonotonic", before_finish)
@@ -135,11 +142,11 @@ nixpkgs.lib.nixos.runTest {
 
     # One daily occurrence == one run == two mocked calls (prebuild + the rebuild: nixos-rebuild,
     # or the install step).
-    first = trigger_daily_upgrade("2027-01-02")
+    first = trigger_daily_upgrade()
     assert first == 2, f"one upgrade should log 2 calls (prebuild + rebuild), got {first}"
 
     # The timer must re-arm: the next daily occurrence adds exactly one more run.
-    next_day = trigger_daily_upgrade("2027-01-03")
+    next_day = trigger_daily_upgrade()
     assert next_day == 2, f"the next day's occurrence should add 2 more calls, got {next_day}"
 
     with subtest("the prebuild runs before the rebuild"):
