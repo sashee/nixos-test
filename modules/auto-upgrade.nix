@@ -260,7 +260,9 @@ let
   # from the running system. operation = "boot" already made it the default generation, so the
   # reboot just activates it. Compares the full system toplevel, so ANY change triggers a reboot --
   # unlike system.autoUpgrade.allowReboot, which reboots only on kernel/initrd/kernel-modules changes.
-  # spec/rpi-features.md: "reboot if the new boot target is different from the booted system".
+  # spec/rpi-features.md: "if the new boot target is different from the booted system: check the
+  # boot partition; if it is valid => reboot". A failed check skips only the reboot: the new
+  # generation stays installed, and the next night's run asks again.
   # A host with its own boot target (the rpi's /boot/normal) names it in `bootTarget`; the
   # rest compare against the system profile, which `nixos-rebuild boot` advances.
   rebootIfChanged = pkgs.writeShellApplication {
@@ -270,6 +272,12 @@ let
       booted="$(readlink -f /run/booted-system)"
       target="$(readlink -f ${lib.escapeShellArg (if cfg.bootTarget != null then cfg.bootTarget else "/nix/var/nix/profiles/system")})"
       if [ "$booted" != "$target" ]; then
+        ${lib.optionalString (cfg.rebootCheck != null) ''
+          if ! ${cfg.rebootCheck}; then
+            echo "auto-upgrade: boot target $target differs from booted system $booted, but the check before the reboot failed; not rebooting"
+            exit 0
+          fi
+        ''}
         echo "auto-upgrade: boot target $target differs from booted system $booted; scheduling reboot"
         shutdown -r +1
       fi
@@ -355,6 +363,15 @@ in
         generation differs from the currently running system -- i.e. on ANY change, not only
         kernel/initrd/kernel-modules changes (which is all `system.autoUpgrade.allowReboot`
         covers). Enable only one of the two reboot paths.
+      '';
+    };
+
+    rebootCheck = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Command that decides whether it is safe to reboot, run when `rebootOnChange` is about to.
+        If it fails there is no reboot; the upgrade itself still succeeds.
       '';
     };
 

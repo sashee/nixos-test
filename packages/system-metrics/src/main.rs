@@ -42,6 +42,7 @@ struct Options {
     dry_run: bool,
     sysfs_root: PathBuf,
     btrfs_scrub_dir: PathBuf,
+    boot_partition_result: Option<PathBuf>,
     hwmon_root: Option<PathBuf>,
     profiles_dir: PathBuf,
     flake_lock: Option<PathBuf>,
@@ -127,6 +128,8 @@ usage: system-metrics [options]
   --btrfs-scrub-dir PATH    directory of btrfs-progs' scrub.status.<uuid> files. They are
                             readable by root only; without them the scrub_* fields are null
                             (default: /var/lib/btrfs)
+  --boot-partition-result PATH  file holding the boot partition check's result, `true` or
+                            `false`; its presence enables the boot_partition_check record
   --hwmon-root PATH         hwmon class directory (default: <sysfs-root>/class/hwmon)
   --profiles-dir PATH       nix profiles directory (default: /nix/var/nix/profiles)
   --flake-lock PATH         deployed flake.lock; without it the common_* fields are null
@@ -177,6 +180,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
         dry_run: false,
         sysfs_root: PathBuf::from("/sys"),
         btrfs_scrub_dir: PathBuf::from("/var/lib/btrfs"),
+        boot_partition_result: None,
         hwmon_root: None,
         profiles_dir: PathBuf::from("/nix/var/nix/profiles"),
         flake_lock: None,
@@ -231,6 +235,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
             }
             "--sysfs-root" => options.sysfs_root = PathBuf::from(value("--sysfs-root")?),
             "--btrfs-scrub-dir" => options.btrfs_scrub_dir = PathBuf::from(value("--btrfs-scrub-dir")?),
+            "--boot-partition-result" => {
+                options.boot_partition_result = Some(PathBuf::from(value("--boot-partition-result")?))
+            }
             "--hwmon-root" => options.hwmon_root = Some(PathBuf::from(value("--hwmon-root")?)),
             "--profiles-dir" => options.profiles_dir = PathBuf::from(value("--profiles-dir")?),
             "--flake-lock" => options.flake_lock = Some(PathBuf::from(value("--flake-lock")?)),
@@ -947,6 +954,14 @@ fn iroh_failsafe_record(
         .with_field("last_engaged_seconds_ago", last_engaged.map(Value::Double))
 }
 
+/// The boot partition check's result. The check reads the raw disk, which takes root, so it runs
+/// before this program does and leaves its answer in a file.
+fn boot_partition_record(result: &Path) -> Record {
+    let valid = read_trimmed(result).and_then(|text| text.parse::<bool>().ok());
+    Record::new("system.boot_partition_check")
+        .with_field("boot_partition_valid", valid.map(Value::Bool))
+}
+
 /// Units to report on: the configured watch list, plus anything currently failing.
 ///
 /// "Failing" includes `auto-restart`, not just `failed`: a unit crash-looping under `Restart=`
@@ -1292,6 +1307,11 @@ fn run(options: Options) -> Result<(), String> {
             ));
         }
     }
+    if let Some(result) = &options.boot_partition_result {
+        if options.wants("system.boot_partition_check") {
+            records.push(boot_partition_record(result));
+        }
+    }
     if options.wants("system.sensor") {
         let hwmon_root = options
             .hwmon_root
@@ -1436,6 +1456,7 @@ mod tests {
         assert!(options.nft.is_none());
         assert!(options.flake_lock.is_none());
         assert!(options.iroh_failsafe_marker.is_none());
+        assert!(options.boot_partition_result.is_none());
     }
 
     #[test]
@@ -1757,6 +1778,27 @@ mod tests {
         assert_eq!(found.as_deref(), Some(BTRFS_UUID));
         assert_eq!(unknown, None);
         assert_eq!(btrfs_uuid(Path::new("/nonexistent"), 0x41aca139_22b00740), None);
+    }
+
+    /// Only the check's own answer counts: no file, or something else in it, says nothing about the
+    /// partition.
+    #[test]
+    fn the_boot_partition_is_valid_invalid_or_unknown() {
+        let dir = fixture_dir("boot-partition");
+        let valid = |content: &str| {
+            fs::write(dir.join("result"), content).unwrap();
+            body_of(&boot_partition_record(&dir.join("result")))["boot_partition_valid"].clone()
+        };
+
+        assert_eq!(valid("true\n"), Value::Bool(true));
+        assert_eq!(valid("false\n"), Value::Bool(false));
+        assert_eq!(valid(""), Value::Null);
+        let missing = boot_partition_record(&dir.join("none"));
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(missing.event_name, "system.boot_partition_check");
+        assert!(missing.attributes.is_empty());
+        assert_eq!(missing.body, vec![("boot_partition_valid".to_owned(), Value::Null)]);
     }
 
     /// A host with no zram sums to zero, not to null: no zram means no RAM spent on swap.

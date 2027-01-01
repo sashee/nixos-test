@@ -64,6 +64,36 @@ nixpkgs.lib.nixos.runTest {
     machine.succeed("shutdown -c || true")
     machine.fail("test -e /run/systemd/shutdown/scheduled")
 
+  '' + (if installPath then ''
+    FAT = "/dev/disk/by-id/virtio-card-part1"
+    MCOPY = f"MTOOLS_SKIP_CHECK=1 ${pkgs.mtools}/bin/mcopy -n -o -i {FAT}"
+
+    def install_step_done():
+        # It was the install step that moved the boot target and armed U-Boot, and the profile
+        # followed.
+        normal = machine.succeed("readlink -f /boot/normal").strip()
+        assert normal.endswith("-stand-in-update-system"), normal
+        assert machine.succeed("readlink -f /nix/var/nix/profiles/system").strip() == normal
+        assert machine.succeed("rpi-boot-env -n upgrade_available").strip() == "1"
+
+    with subtest("no reboot onto a damaged boot partition, but the update itself goes through"):
+        machine.succeed(
+            f"{MCOPY} ::/config.txt /run/config.txt",
+            f"echo damaged > /run/damaged.txt && {MCOPY} /run/damaged.txt ::/config.txt",
+        )
+        machine.succeed("systemctl start nixos-upgrade.service")
+        assert machine.succeed("systemctl show -p Result --value nixos-upgrade.service").strip() == "success"
+        install_step_done()
+        machine.fail("test -e /run/systemd/shutdown/scheduled")
+        # Why not, and what is wrong with the partition.
+        invocation = machine.succeed("systemctl show -p InvocationID --value nixos-upgrade.service").strip()
+        for line in ("files: config.txt is sha256-.*, not sha256-", "the check before the reboot failed; not rebooting"):
+            machine.wait_until_succeeds(
+                f"journalctl _SYSTEMD_INVOCATION_ID={invocation} -o cat | grep -q '{line}'", timeout=30)
+
+    # Repaired. The next run has nothing new to install, and still owes the reboot.
+    machine.succeed(f"{MCOPY} /run/config.txt ::/config.txt")
+  '' else "") + ''
     machine.succeed("systemctl start nixos-upgrade.service")
   '' + (if expectReboot then ''
     # New generation differs from booted -> reboot scheduled (the host config
@@ -72,12 +102,7 @@ nixpkgs.lib.nixos.runTest {
 
     machine.succeed("shutdown -c || true")
   '' + (if installPath then ''
-    # It was the install step that moved the boot target and armed U-Boot, and the profile
-    # followed.
-    normal = machine.succeed("readlink -f /boot/normal").strip()
-    assert normal.endswith("-stand-in-update-system"), normal
-    assert machine.succeed("readlink -f /nix/var/nix/profiles/system").strip() == normal
-    assert machine.succeed("rpi-boot-env -n upgrade_available").strip() == "1"
+    install_step_done()
   '' else "") else ''
     # The upgrade completes and stages the new generation, but the machine must
     # stay up: activation waits for the next manual reboot (operation = "boot").

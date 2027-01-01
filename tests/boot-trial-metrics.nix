@@ -4,7 +4,7 @@
 # point: the producer sets the OTLP event_name by hand (the protobuf binding predates the
 # field), and only the receiver's view shows whether it became the record's type.
 #
-# The node is tests/rpi-deployed-boot-node.nix's: the boot loader on, a U-Boot environment disk
+# The node is tests/rpi-deployed-boot-node.nix's: the boot loader on, a card with its environment
 # and /boot laid out as the card image lays them out, so what is reported is read from the
 # same places as on the Pi. What hosts/rpi5/boot-hardware.nix sets for monitoring is set here
 # too (it is mkRpi5-only).
@@ -156,7 +156,7 @@ nixpkgs.lib.nixos.runTest {
 
     with subtest("an unreadable environment: fw_readable false and no counters"):
         machine.succeed(
-            "dd if=/dev/zero of=/dev/disk/by-id/virtio-ubootenv bs=1M count=32 conv=fsync status=none"
+            "dd if=/dev/zero of=/dev/disk/by-id/virtio-card bs=1M count=32 conv=fsync status=none"
         )
         body = produce()["body"]
         assert body == {

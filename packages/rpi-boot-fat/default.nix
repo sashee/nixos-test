@@ -151,20 +151,7 @@ let
   '';
 
   # ---- hash checks against the spec ------------------------------------------------------
-  # `* name (`sha256-...`)` bullets anywhere in the spec, plus the pre-first-partition hash.
-  specHashes =
-    let
-      lines = lib.splitString "\n" (builtins.readFile specFile);
-      fileHash = l: builtins.match "[[:space:]]*\\* ([A-Za-z0-9._,-]+) \\(`(sha256-[A-Za-z0-9+/=]+)`\\).*" l;
-      regionHash = l: builtins.match "\\* the hash from 1MiB to 32MiB: `(sha256-[A-Za-z0-9+/=]+)`.*" l;
-    in
-    builtins.listToAttrs (lib.concatMap
-      (l:
-        let f = fileHash l; r = regionHash l; in
-        if f != null then [ (lib.nameValuePair (builtins.elemAt f 0) (builtins.elemAt f 1)) ]
-        else if r != null then [ (lib.nameValuePair "pre-first-partition" (builtins.head r)) ]
-        else [ ])
-      lines);
+  specHashes = import ../../lib/rpi-boot-hashes.nix { inherit lib; } specFile;
   actualFiles = {
     "config.txt" = configTxt;
     "u-boot.bin" = "${uboot}/u-boot.bin";
@@ -194,6 +181,8 @@ let
 in
 {
   inherit uboot configTxt eeprom dtbs envImage preFirstPartition fatFiles specHashes;
+  # What fatFiles holds, without building it.
+  fatFileNames = builtins.attrNames (removeAttrs actualFiles [ "pre-first-partition" ]);
   checks = {
     # Everything that runs on any build machine.
     rpi-fat-hashes = hashCheck [

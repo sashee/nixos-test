@@ -75,6 +75,7 @@ let
       report_enabled=${lib.escapeShellArg (lib.boolToString cfg.report.enable)}
       smart_enabled=${lib.escapeShellArg (lib.boolToString cfg.smart.enable)}
       restic_enabled=${lib.escapeShellArg (lib.boolToString cfg.restic.enable)}
+      boot_partition_enabled=${lib.escapeShellArg (lib.boolToString cfg.bootPartition.enable)}
       btrfs_scrub_enabled=${lib.escapeShellArg (lib.boolToString cfg.btrfsScrub.enable)}
       disk_space_enabled=${lib.escapeShellArg (lib.boolToString cfg.diskSpace.enable)}
       monitoring_auto_upgrade_enabled=${lib.escapeShellArg (lib.boolToString cfg.autoUpgrade.enable)}
@@ -331,6 +332,23 @@ let
         fi
       }
 
+      check_boot_partition() {
+        if [ "$boot_partition_enabled" != "true" ]; then
+          skip "boot-partition: disabled"
+          return 0
+        fi
+
+        ${lib.optionalString cfg.bootPartition.enable ''
+          if result="$(${lib.getExe config.common.bootPartitionCheck.command} 2>&1)"; then
+            ok "boot-partition: $result"
+          else
+            while IFS= read -r problem; do
+              fail "boot-partition: $problem"
+            done <<< "$result"
+          fi
+        ''}
+      }
+
       check_auto_upgrade() {
         if [ "$monitoring_auto_upgrade_enabled" != "true" ]; then
           skip "auto-upgrade: disabled"
@@ -466,6 +484,7 @@ let
       check_restic
       check_disk_space
       check_btrfs_scrub
+      check_boot_partition
       check_auto_upgrade
       check_nix_gc
       check_generations
@@ -602,6 +621,13 @@ in
         uncorrectable errors. Fails until a later scrub is clean, so after repairing the
         damage run `btrfs scrub start -B /` to clear it.
       '';
+    };
+
+    bootPartition.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = (config.common ? bootPartitionCheck) && config.common.bootPartitionCheck.enable;
+      defaultText = lib.literalExpression "config.common.bootPartitionCheck.enable";
+      description = "Whether to check that the partition table and the boot partition are intact.";
     };
 
     restic = {

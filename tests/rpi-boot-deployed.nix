@@ -12,10 +12,12 @@
 #     environment device and the FAT staying unmounted. Only mkRpi5 composes that file; every
 #     test node boots QEMU's disk and its own command line.
 #   * THE PERIODIC SCRUB. It is on because that root is btrfs, so on the deployed system only.
+#   * THE BOOT PARTITION CHECK's disk and files (spec/features/system/checking-boot-partition.md).
+#     The VM tests replace both with their own card's.
 #
 # Reads the rendered units where the claim is about what systemd was told, the options where
 # the option is the artefact. Fails with `throw` during evaluation.
-{ pkgs, host }:
+{ pkgs, host, fat }:
 
 let
   lib = pkgs.lib;
@@ -61,6 +63,7 @@ let
   wantParams = [
     "reboot=w" "coherent_pool=1M" "pci=pcie_bus_safe" "numa_policy=interleave" "numa=fake=8"
     "console=ttyAMA10,115200" "8250.nr_uarts=1" "bcm2835_wdt.nowayout=1" "watchdog.open_timeout=300"
+    "gpt"
   ];
   hardware =
     lib.optional (!cfg.common.rpiBootloader.enable) "the U-Boot boot-state machine is off"
@@ -93,7 +96,32 @@ let
     ++ lib.optional (!lib.elem "timers.target" cfg.systemd.timers.btrfs-scrub.wantedBy or [ ])
       "btrfs-scrub.timer is not started (not wanted by timers.target)";
 
-  errors = timers ++ blessChecks ++ hardware ++ scrub;
+  check = cfg.common.bootPartitionCheck;
+  checkCommand = lib.getExe check.command;
+  bootPartition =
+    lib.optional (!check.enable) "the boot partition check is off"
+    ++ lib.optional (check.disk != "/dev/disk/by-path/platform-1000fff000.mmc")
+      "the boot partition check reads ${check.disk}, not the SD card"
+    ++ lib.optional (check.partition != "/dev/disk/by-path/platform-1000fff000.mmc-part1")
+      "the boot partition check reads ${check.partition}, not the SD card's first partition"
+    # "there are no other files in the partition": the image's FAT holds these and the check
+    # knows all of them. That their contents have these hashes is rpi-fat-hashes'.
+    ++ lib.optional (lib.attrNames check.files != fat.fatFileNames)
+      "the boot partition check expects ${toString (lib.attrNames check.files)}; the image has ${toString fat.fatFileNames}"
+    ++ lib.optional (!check.completeFileList) "the boot partition check lets other files pass"
+    # Its three users.
+    ++ lib.optional (cfg.common.autoUpgrade.rebootCheck != checkCommand)
+      "the auto-upgrade reboots without the boot partition check"
+    ++ lib.optional (!(cfg.common.monitoring.enable && cfg.common.monitoring.bootPartition.enable))
+      "the healthcheck does not run the boot partition check"
+    # "runs every 6 hours"
+    ++ expectDirective "system-metrics-boot-partition.timer" "OnUnitActiveSec" [ "6h" ]
+    ++ lib.optional (directive "system-metrics-boot-partition.timer" "OnBootSec" == [ ])
+      "system-metrics-boot-partition.timer never starts (no OnBootSec)"
+    ++ lib.optional (!lib.elem "timers.target" cfg.systemd.timers.system-metrics-boot-partition.wantedBy or [ ])
+      "system-metrics-boot-partition.timer is not started (not wanted by timers.target)";
+
+  errors = timers ++ blessChecks ++ hardware ++ scrub ++ bootPartition;
 in
 if errors != [ ] then
   throw ''
@@ -103,5 +131,5 @@ if errors != [ ] then
   ''
 else
   pkgs.runCommand "rpi-boot-deployed-check" { } ''
-    echo "boot-state timers, bless checks, boot hardware and scrub timer verified on ${cfg.networking.hostName}" > $out
+    echo "boot-state timers, bless checks, boot hardware, scrub timer and boot partition check verified on ${cfg.networking.hostName}" > $out
   ''

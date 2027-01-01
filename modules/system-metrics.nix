@@ -125,7 +125,9 @@ let
     # failure at all, and at four runs a day the records thinning out is not something anyone
     # notices. Gated on the same condition that creates the unit, so a host with no DoH providers
     # does not watch a name that matches nothing.
-    ++ lib.optional (cfg.dnsProviders != { }) "system-metrics-dns.service";
+    ++ lib.optional (cfg.dnsProviders != { }) "system-metrics-dns.service"
+    # The boot partition check's producer, for the same reason.
+    ++ lib.optional cfg.bootPartition.enable "system-metrics-boot-partition.service";
 
   # Timers where a stopped schedule is invisible until something else goes wrong. Deliberately
   # not every timer on the host: 11 of them at this cadence would be more rows per year than the
@@ -269,6 +271,77 @@ let
     "${config.systemd.package}/bin/journalctl"
   ]
   ++ dohProviderArgs ++ resourceArgs;
+
+  bootPartitionRuntimeDir = "system-metrics-boot-partition";
+  bootPartitionResult = "/run/${bootPartitionRuntimeDir}/result";
+  # What is wrong goes to the journal, as the measurement only says that something is.
+  recordBootPartition = pkgs.writeShellScript "system-metrics-record-boot-partition" ''
+    if ${lib.getExe config.common.bootPartitionCheck.command}; then valid=true; else valid=false; fi
+    echo "$valid" > ${bootPartitionResult}
+  '';
+  bootPartitionCollectArgs = [
+    "--socket"
+    cfg.socketPath
+    "--only"
+    "system.boot_partition_check"
+    "--boot-partition-result"
+    bootPartitionResult
+  ]
+  ++ resourceArgs;
+
+  # What the producers on a slower schedule than the main one have in common.
+  slowService = {
+    # Same ordering as the main unit, for the same reason.
+    after = [
+      (if cfg.viaCollector then "mp-collector.service" else "monitoring-platform.service")
+      "time-sync.target"
+    ];
+
+    # Same gate as the main collector, and it matters more for the DoH half: every field its record
+    # carries is an age, so a pre-sync run would date them against a clock reading somewhere near
+    # the epoch.
+    unitConfig.ConditionPathExists = lib.mkIf cfg.requireClockSync cfg.syncedMarker;
+
+    serviceConfig = {
+      Type = "oneshot";
+
+      DynamicUser = true;
+      SupplementaryGroups = [ cfg.group ];
+
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      CapabilityBoundingSet = "";
+      # Stricter than the main collector where it can be, because these read a file or a journal
+      # and a unix socket, and most of the reasons that unit has to relax them do not apply: they
+      # walk no mount table, so /home can be gone entirely, and they scan no block devices.
+      ProtectHome = true;
+      PrivateTmp = true;
+      PrivateDevices = true;
+      # NOT ProcSubset = "pid", and the reason is not about the collectors these runs select.
+      # `subset=pid` hides every non-process file in /proc, /proc/sys included, and the
+      # producer reads /proc/sys/kernel/hostname and /proc/sys/kernel/random/boot_id
+      # UNCONDITIONALLY -- before `--only` is consulted, because they are resource attributes
+      # rather than a measurement. With them hidden this unit still posts a batch in which
+      # every body field is right and every record is anonymous: no host.name, no boot_id. On
+      # a fleet that is not a degraded record, it is a record attributed to nobody, and it
+      # fails silently because the reads are already Option-valued for the case where /proc is
+      # not there at all. tests/time-dns-providers.nix asserts the envelope for exactly this.
+      ProtectProc = "invisible";
+      ProtectKernelTunables = true;
+      ProtectKernelModules = true;
+      ProtectControlGroups = true;
+      ProtectClock = true;
+      ProtectHostname = true;
+      RestrictNamespaces = true;
+      RestrictRealtime = true;
+      RestrictSUIDSGID = true;
+      LockPersonality = true;
+      MemoryDenyWriteExecute = true;
+      SystemCallFilter = [ "@system-service" ];
+      SystemCallArchitectures = "native";
+      RestrictAddressFamilies = [ "AF_UNIX" ];
+    };
+  };
 
   # The same invocation the timer runs, on the operator's PATH. `system-metrics --dry-run`
   # prints the batch the next run would send without sending it, which on a headless box
@@ -658,6 +731,28 @@ in
           and `AccuracySec` is generous because nothing here is time-critical -- it lets systemd
           coalesce the wakeup rather than waking the box alone for it.
         '';
+      };
+    };
+
+    bootPartition = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = commonFeature [ "bootPartitionCheck" "enable" ] false;
+        defaultText = lib.literalExpression "config.common.bootPartitionCheck.enable";
+        description = ''
+          Whether to run the boot partition check and report its result as
+          `system.boot_partition_check`.
+        '';
+      };
+
+      timerConfig = lib.mkOption {
+        type = lib.types.attrsOf lib.types.anything;
+        default = {
+          OnBootSec = "10m";
+          OnUnitActiveSec = "6h";
+          AccuracySec = "5m";
+        };
+        description = "systemd timer configuration for the boot partition check.";
       };
     };
 
@@ -1096,68 +1191,47 @@ in
     # the one above, because the producer holds no state -- there is nowhere for it to remember
     # "I last did the DoH read four hours ago", so the only thing that can run a subset on a
     # slower cadence is a second timer.
-    systemd.services.system-metrics-dns = lib.mkIf (cfg.dnsProviders != { }) {
-      description = "Report DoH upstream health to the local monitoring platform";
-      # Same ordering as the main unit, for the same reason.
-      after = [
-        (if cfg.viaCollector then "mp-collector.service" else "monitoring-platform.service")
-        "time-sync.target"
-      ];
-
-      # Same gate as the main collector, and it matters more here: every field this record carries
-      # is an age, so a pre-sync run would date them against a clock reading somewhere near the
-      # epoch.
-      unitConfig.ConditionPathExists = lib.mkIf cfg.requireClockSync cfg.syncedMarker;
-
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = lib.escapeShellArgs ([ (lib.getExe cfg.package) ] ++ dnsCollectArgs);
-
-        DynamicUser = true;
-        SupplementaryGroups = [ cfg.group "systemd-journal" ];
-
-        # No CPU sample to wait out; this is one journalctl read and one post.
-        TimeoutStartSec = "60s";
-
-        NoNewPrivileges = true;
-        ProtectSystem = "strict";
-        CapabilityBoundingSet = "";
-        # Stricter than the main collector where it can be, because this one reads exactly two
-        # things -- a journal and a unix socket -- and most of the reasons that unit has to relax
-        # them do not apply: it walks no mount table, so /home can be gone entirely, and it scans
-        # no block devices.
-        ProtectHome = true;
-        PrivateTmp = true;
-        PrivateDevices = true;
-        # NOT ProcSubset = "pid", and the reason is not about the collectors this run selects.
-        # `subset=pid` hides every non-process file in /proc, /proc/sys included, and the
-        # producer reads /proc/sys/kernel/hostname and /proc/sys/kernel/random/boot_id
-        # UNCONDITIONALLY -- before `--only` is consulted, because they are resource attributes
-        # rather than a measurement. With them hidden this unit still posts a batch in which
-        # every body field is right and every record is anonymous: no host.name, no boot_id. On
-        # a fleet that is not a degraded record, it is a record attributed to nobody, and it
-        # fails silently because the reads are already Option-valued for the case where /proc is
-        # not there at all. tests/time-dns-providers.nix asserts the envelope for exactly this.
-        ProtectProc = "invisible";
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
-        ProtectControlGroups = true;
-        ProtectClock = true;
-        ProtectHostname = true;
-        RestrictNamespaces = true;
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
-        SystemCallFilter = [ "@system-service" ];
-        SystemCallArchitectures = "native";
-        RestrictAddressFamilies = [ "AF_UNIX" ];
-      };
-    };
+    systemd.services.system-metrics-dns = lib.mkIf (cfg.dnsProviders != { }) (lib.mkMerge [
+      slowService
+      {
+        description = "Report DoH upstream health to the local monitoring platform";
+        serviceConfig = {
+          ExecStart = lib.escapeShellArgs ([ (lib.getExe cfg.package) ] ++ dnsCollectArgs);
+          SupplementaryGroups = [ "systemd-journal" ];
+          # No CPU sample to wait out; this is one journalctl read and one post.
+          TimeoutStartSec = "60s";
+        };
+      }
+    ]);
 
     systemd.timers.system-metrics-dns = lib.mkIf (cfg.dnsProviders != { }) {
       wantedBy = [ "timers.target" ];
       timerConfig = cfg.dns.timerConfig // { Unit = "system-metrics-dns.service"; };
+    };
+
+    # The boot partition check, six-hourly too. It reads the raw disk, so root runs it ahead of the
+    # producer and leaves the result in the unit's own runtime directory -- which systemd removes
+    # after every run, so a check that could not run leaves a null behind, not the last answer.
+    systemd.services.system-metrics-boot-partition = lib.mkIf cfg.bootPartition.enable (lib.mkMerge [
+      slowService
+      {
+        description = "Check the boot partition and report it to the local monitoring platform";
+        serviceConfig = {
+          ExecStartPre = "-+${recordBootPartition}";
+          ExecStart = lib.escapeShellArgs ([ (lib.getExe cfg.package) ] ++ bootPartitionCollectArgs);
+          RuntimeDirectory = bootPartitionRuntimeDir;
+          # PrivateDevices also closes the unit's device cgroup, which `+` does not get around.
+          DeviceAllow = map (device: "${device} r")
+            [ config.common.bootPartitionCheck.disk config.common.bootPartitionCheck.partition ];
+          # A second's work, but on an SD card that a build may be keeping busy.
+          TimeoutStartSec = "5min";
+        };
+      }
+    ]);
+
+    systemd.timers.system-metrics-boot-partition = lib.mkIf cfg.bootPartition.enable {
+      wantedBy = [ "timers.target" ];
+      timerConfig = cfg.bootPartition.timerConfig // { Unit = "system-metrics-boot-partition.service"; };
     };
   };
 }

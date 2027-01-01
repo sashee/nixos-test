@@ -68,6 +68,8 @@ in
     # The U-Boot boot-state machine. Enabled by ./boot-hardware.nix (mkRpi5), whose card it
     # needs; imported here so test nodes run the same logic against a test disk.
     ../../modules/rpi-bootloader.nix
+    # The check of its partition table and FAT partition, which rpi-bootloader.nix turns on.
+    ../../modules/boot-partition-check.nix
     # Same default-deny inbound firewall as the laptops (nftables backend,
     # allowPing=false + ICMP echo-drop pre-table). The iroh tunnel is unaffected;
     # the setup-portal ports are opened at runtime, on the AP interface, only while setup mode runs.
@@ -124,7 +126,11 @@ in
   # of 6.18.65-stable_20261127), so without `psi=1` there is no /proc/pressure and every psi_*
   # field of system.host is null. systemd-oomd runs here but manages no slice (nothing sets
   # ManagedOOM*), so turning pressure tracking on does not give it anything to kill.
-  boot.kernelParams = [ "psi=1" ];
+  #
+  # Spec: `gpt`, against partition table problems (spec/features/system/system.md). With it the
+  # kernel reads the partitions from the backup GPT, in the disk's last sector, when the primary
+  # is damaged; without it that disk has no partitions, and no root.
+  boot.kernelParams = [ "psi=1" "gpt" ];
 
   # Dirty-page writeback thresholds, a quarter of the laptop values (see
   # modules/laptop-base.nix, which this host does not import). Both scales are

@@ -234,9 +234,9 @@ in
       type = lib.types.str;
       default = "/dev/disk/by-path/platform-1000fff000.mmc";
       description = ''
-        Block device holding the U-Boot environment copies (at 8 MiB and 24 MiB). The default
-        is the Pi 5's SD controller, the card U-Boot's `mmc 0` reads. Tests point it at a disk
-        of their own.
+        The card: the block device holding the U-Boot environment copies (at 8 MiB and 24 MiB)
+        and the FAT partition (modules/boot-partition-check.nix). The default is the Pi 5's SD
+        controller, the card U-Boot's `mmc 0` reads. Tests point it at a disk of their own.
       '';
     };
 
@@ -455,6 +455,19 @@ in
       updateGate = lib.getExe updateGate;
       installCommand = lib.getExe installStep;
       bootTarget = normalLink;
+      # spec/rpi-features.md, "Auto upgrade": reboot only if the boot partition is valid.
+      rebootCheck = lib.getExe config.common.bootPartitionCheck.command;
+    };
+
+    # The card's FAT partition, held to the files the spec lists ("there are no other files in
+    # the partition").
+    common.bootPartitionCheck = {
+      enable = true;
+      disk = cfg.envDevice;
+      files = removeAttrs
+        (import ../lib/rpi-boot-hashes.nix { inherit lib; } ../spec/features/rpi/rpi-bootloader.md)
+        [ "pre-first-partition" ];
+      completeFileList = true;
     };
   };
 }
